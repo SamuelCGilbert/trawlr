@@ -813,6 +813,12 @@ private slots:
         m_search->setText("a");
         QTRY_COMPARE(status(), QStringLiteral("2 items  ·  1 folder excluded"));
 
+        // excluded: looks in the excluded folder anyway, and says so.
+        m_search->setText("excluded: rs");
+        QTRY_COMPARE(status(), QStringLiteral("2 items  ·  excluded folders included"));
+        m_search->setText("rs");
+        QTRY_COMPARE(status(), QStringLiteral("0 items  ·  1 folder excluded"));
+
         OptionsDialog::setExcludedFolders({});
         MainWindow::applySettingsToAll(false);
         m_search->setText("rs");

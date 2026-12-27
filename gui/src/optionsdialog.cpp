@@ -557,7 +557,8 @@ QWidget *OptionsDialog::buildSearchPage()
     auto *ex = new QGroupBox(tr("Excluded folders"), page);
     auto *el = new QVBoxLayout(ex);
     el->addWidget(hintLabel(tr("These folders, and everything in them, are left out of the results. "
-                               "Right-click a result and choose Exclude from Results to add one."), ex));
+                               "Right-click a result and choose Exclude from Results to add one. "
+                               "Add excluded: to a search to look in them anyway."), ex));
     auto *row = new QHBoxLayout;
     m_excluded = new QListWidget(ex);
     m_excluded->setObjectName("excludedFolders");
