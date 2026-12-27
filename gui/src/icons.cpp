@@ -38,6 +38,13 @@ static void strokeGlyph(QPainter &p, Glyph g)
         path.moveTo(5, 12);
         path.lineTo(19, 12);
         break;
+    case Cloud:
+        path.moveTo(7, 18.5);
+        path.cubicTo(0.7, 18.5, 0.5, 10, 6, 9);
+        path.cubicTo(7.7, 2.5, 17.1, 3.3, 17.9, 10);
+        path.cubicTo(23.6, 10.5, 23.2, 18.5, 17.5, 18.5);
+        path.closeSubpath();
+        break;
     case Folder:
         path.moveTo(3.5, 7);
         path.quadTo(3.5, 5, 5.5, 5);

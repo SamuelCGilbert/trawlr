@@ -7,6 +7,7 @@
 #include "mainwindow.h"
 #include "optionsdialog.h"
 #include "resultstore.h"
+#include "remotedownload.h"
 #include "resultsview.h"
 #include "shortcuts.h"
 #include "terminal.h"
@@ -17,11 +18,16 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocalServer>
 #include <QMenu>
+#include <QProgressBar>
+#include <QSpinBox>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -39,6 +45,59 @@ public:
     QList<QUrl> urls;
 public slots:
     void open(const QUrl &u) { urls << u; }
+};
+
+// The normal query connection stays open while downloads use fresh sockets.
+class RemoteServer : public QLocalServer {
+public:
+    UrlCatcher catcher;
+    QByteArray oldSocket = qgetenv("TRAWLRD_SOCKET");
+    QByteArray payload = QByteArray("ab\0cd\nef", 8);
+    QJsonObject row{{"remote", "Nextcloud"}, {"rpath", "Videos/clip.mp4"}, {"p", QDir::toNativeSeparators("Nextcloud:/Videos")},
+                    {"n", "clip.mp4"}, {"s", payload.size()}, {"m", 1735234020}, {"web", "https://example.org/files?dir=/Videos&scrollto=clip.mp4"}};
+    QList<QJsonObject> downloads;
+    std::function<void(QLocalSocket *)> reply = [this](QLocalSocket *socket) {
+        // A single write deliberately coalesces the header with binary content.
+        socket->write("{\"ok\":true,\"size\":8,\"mtime\":1735234020}\n" + payload);
+        socket->disconnectFromServer();
+    };
+
+    RemoteServer()
+    {
+        QDesktopServices::setUrlHandler("file", &catcher, "open");
+        QDesktopServices::setUrlHandler("https", &catcher, "open");
+        connect(this, &QLocalServer::newConnection, this, [this] {
+            auto *socket = nextPendingConnection();
+            connect(socket, &QLocalSocket::readyRead, this, [this, socket] {
+                while (socket->canReadLine()) {
+                    const auto op = QJsonDocument::fromJson(socket->readLine()).object();
+                    if (op["op"] == "download") {
+                        downloads.append(op);
+                        reply(socket);
+                        return;
+                    }
+                    if (op["op"] == "query") {
+                        const QJsonObject result{{"qid", op["qid"]}, {"total", 1}, {"state", "ready"}, {"rows", QJsonArray{row}}};
+                        socket->write(QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n');
+                    }
+                }
+            });
+        });
+    }
+
+    bool start()
+    {
+        const QString name = "trawlr-test-" + QUuid::createUuid().toString(QUuid::Id128);
+        qputenv("TRAWLRD_SOCKET", name.toLocal8Bit());
+        return listen(name);
+    }
+
+    ~RemoteServer() override
+    {
+        QDesktopServices::unsetUrlHandler("https");
+        QDesktopServices::unsetUrlHandler("file");
+        qputenv("TRAWLRD_SOCKET", oldSocket);
+    }
 };
 
 class GuiTest : public QObject {
@@ -105,6 +164,19 @@ private slots:
     void initTestCase()
     {
         QVERIFY(m_dir.isValid());
+        qputenv("TRAWLR_CACHE_DIR", m_dir.filePath("cache").toLocal8Bit());
+        QSettings().clear();
+    }
+
+    void init()
+    {
+        // The remote tests exercise the window without a trawlrd binary.
+        if (QByteArray(QTest::currentTestFunction()).startsWith("remote")) {
+            RemoteCache::clear();
+            return;
+        }
+        if (m_win)
+            return;
         write("docs/alpha report.pdf", 3000);
         write("docs/beta.txt", 10);
         write("src/Alpha.rs", 500);
@@ -119,7 +191,6 @@ private slots:
         QVERIFY2(m_daemon.waitForStarted(), qPrintable("cannot start " + bin));
         QTRY_VERIFY(QFile::exists(sock));
 
-        QSettings().clear();
         m_win = new MainWindow(QString());
         m_win->resize(1000, 600);
         m_win->show();
@@ -898,11 +969,255 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(status(), QStringLiteral("9 items"), 15000);
     }
 
+    void remoteLocalCopy()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        write("mounted/clip.mp4", 8);
+        const QString local = QDir::toNativeSeparators(tree() + "/mounted/clip.mp4");
+        server.row.insert("local", local);
+        MainWindow win({});
+        win.show();
+        auto *store = win.findChild<ResultStore *>();
+        auto *view = win.findChild<ResultsView *>();
+        QTRY_VERIFY(store->cached(0));
+        const Row row = *store->cached(0);
+        QVERIFY(row.isRemote());
+        QCOMPARE(row.remote, "Nextcloud");
+        QCOMPARE(row.remotePath, "Videos/clip.mp4");
+        QCOMPARE(row.localPath, local);
+        QCOMPARE(row.webUrl, server.row["web"].toString());
+        QCOMPARE(row.path(), QDir::toNativeSeparators("Nextcloud:/Videos/clip.mp4"));
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Return);
+        QCOMPARE(server.catcher.urls, QList<QUrl>{QUrl::fromLocalFile(local)});
+        QVERIFY(server.downloads.isEmpty());
+        QCOMPARE(RemoteCache::usage().files, 0);
+
+        QVERIFY(view->editName());
+        auto *editor = view->findChild<QLineEdit *>("renameEdit");
+        editor->setText("movie.mp4");
+        QTest::keyClick(editor, Qt::Key_Return);
+        const QString renamed = QDir::toNativeSeparators(tree() + "/mounted/movie.mp4");
+        QTRY_VERIFY(QFileInfo::exists(renamed));
+        QCOMPARE(store->cached(0)->localPath, renamed);
+        QCOMPARE(store->cached(0)->remotePath, "Videos/movie.mp4");
+        QTest::keyClick(view, Qt::Key_Return);
+        QCOMPARE(server.catcher.urls.last(), QUrl::fromLocalFile(renamed));
+        QVERIFY(server.downloads.isEmpty());
+    }
+
+    void remoteFolderInBrowser()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        server.row.insert("p", QDir::toNativeSeparators("Nextcloud:/"));
+        server.row.insert("n", "Videos");
+        server.row.insert("rpath", "Videos");
+        server.row.insert("d", true);
+        server.row.insert("web", "https://example.org/files?dir=/Videos");
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        QCOMPARE(store->cached(0)->path(), QDir::toNativeSeparators("Nextcloud:/Videos"));
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Return);
+        const QUrl web(server.row["web"].toString());
+        QCOMPARE(server.catcher.urls, QList<QUrl>{web});
+        emit view->activated(ResultsView::ColPath, Qt::NoModifier);
+        QCOMPARE(server.catcher.urls, (QList<QUrl>{web, web}));
+        QVERIFY(server.downloads.isEmpty());
+    }
+
+    void remoteDownloadAndReuse()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        MainWindow win({});
+        win.show();
+        auto *store = win.findChild<ResultStore *>();
+        auto *view = win.findChild<ResultsView *>();
+        QTRY_VERIFY(store->cached(0));
+        Row row = *store->cached(0);
+        view->selectOnly(0);
+        view->setFocus();
+        QTRY_VERIFY(view->hasFocus());
+        QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QApplication::clipboard()->text(), row.path());
+        QVERIFY(!QApplication::clipboard()->mimeData()->hasUrls());
+        QVERIFY(!view->editName());
+        QTest::keyClick(view, Qt::Key_Return);
+        QTRY_COMPARE(server.catcher.urls.size(), 1);
+        const QString path = m_dir.filePath("cache/Nextcloud/Videos/clip.mp4");
+        QCOMPARE(server.catcher.urls.first(), QUrl::fromLocalFile(path));
+        QCOMPARE(server.downloads.size(), 1);
+        QCOMPARE(server.downloads.first(), (QJsonObject{{"op", "download"}, {"remote", row.remote}, {"path", row.remotePath}}));
+        QFile cached(path);
+        QVERIFY(cached.open(QIODevice::ReadOnly));
+        QCOMPARE(cached.readAll(), server.payload);
+        cached.close();
+        QCOMPARE(QFileInfo(path).lastModified().toSecsSinceEpoch(), row.mtime);
+        QVERIFY(!QFile::exists(path + ".part"));
+        QTest::keyClick(view, Qt::Key_Return);
+        QCOMPARE(server.catcher.urls.size(), 2);
+        QCOMPARE(server.downloads.size(), 1);
+        QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QApplication::clipboard()->mimeData()->urls(), server.catcher.urls.mid(0, 1));
+        row.mtime += 2;
+        QCOMPARE(RemoteCache::lookup(row), path);
+        row.mtime++;
+        QVERIFY(RemoteCache::lookup(row).isEmpty());
+        row.mtime = 0;
+        row.size++;
+        QVERIFY(RemoteCache::lookup(row).isEmpty());
+    }
+
+    void remoteDownloadFailureAndRetry()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        const auto success = server.reply;
+        server.reply = [](QLocalSocket *socket) {
+            socket->write("{\"ok\":true,\"size\":8}\nshort");
+            socket->disconnectFromServer();
+        };
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        const QString path = RemoteCache::pathFor(*store->cached(0));
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Return);
+        auto retry = [&win]() -> QPushButton * {
+            for (auto *button : win.findChildren<QPushButton *>())
+                if (button->isVisible() && button->text() == "Retry")
+                    return button;
+            return nullptr;
+        };
+        QTRY_VERIFY(retry());
+        QVERIFY(!QFile::exists(path + ".part"));
+        QVERIFY(!QFile::exists(path));
+        QVERIFY(server.catcher.urls.isEmpty());
+        QFile stale(path);
+        QVERIFY(stale.open(QIODevice::WriteOnly));
+        QCOMPARE(stale.write("old"), 3);
+        stale.close();
+        server.reply = [](QLocalSocket *socket) {
+            socket->write("{\"ok\":false,\"error\":\"Not available\"}\n");
+            socket->disconnectFromServer();
+        };
+        retry()->click();
+        QTRY_VERIFY(retry());
+        QCOMPARE(server.downloads.size(), 2);
+        QVERIFY(!QFile::exists(path + ".part"));
+        QVERIFY(stale.open(QIODevice::ReadOnly));
+        QCOMPARE(stale.readAll(), QByteArray("old"));
+        stale.close();
+        QVERIFY(server.catcher.urls.isEmpty());
+        server.reply = success;
+        retry()->click();
+        QTRY_COMPARE(server.catcher.urls.size(), 1);
+        QCOMPARE(server.catcher.urls.first(), QUrl::fromLocalFile(path));
+        QCOMPARE(RemoteCache::lookup(*store->cached(0)), path);
+    }
+
+    void remoteCancelAndUnknownSize()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        QLocalSocket *stream = nullptr;
+        server.reply = [&stream](QLocalSocket *socket) {
+            stream = socket;
+            stream->write("{\"ok\":tr");
+        };
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        const QString path = RemoteCache::pathFor(*store->cached(0));
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Return);
+        QTRY_VERIFY(stream);
+        stream->write("ue,\"size\":null}\n" + QByteArray(70000, 'x'));
+        QTRY_VERIFY(QFileInfo(path + ".part").size() > 0);
+        QCOMPARE(win.findChild<QProgressBar *>("downloadProgress")->maximum(), 0);
+        RemoteCache::clear();
+        QVERIFY(QFile::exists(path + ".part"));
+        win.findChild<QPushButton *>("cancelDownload")->click();
+        QVERIFY(!QFile::exists(path + ".part"));
+        QVERIFY(!QFile::exists(path));
+        QTRY_COMPARE(stream->state(), QLocalSocket::UnconnectedState);
+        QVERIFY(server.catcher.urls.isEmpty());
+        server.reply = [&server](QLocalSocket *socket) {
+            socket->write("{\"ok\":true}\n" + server.payload);
+            socket->disconnectFromServer();
+        };
+        QTest::keyClick(view, Qt::Key_Return);
+        QTRY_COMPARE(server.catcher.urls.size(), 1);
+        QCOMPARE(RemoteCache::lookup(*store->cached(0)), path);
+    }
+
+    void remoteCacheLimitAndPaths()
+    {
+        Row row;
+        row.remote = "Nextcloud";
+        row.size = 8;
+        for (const auto &invalid : QStringList{"", "../clip", "a//b", "a/./b", "/clip", "D:/clip", "a\\b", QString("a") + QChar(0)}) {
+            row.remotePath = invalid;
+            QVERIFY(RemoteCache::pathFor(row).isEmpty());
+        }
+        row.remotePath = "clip";
+        row.remote = "../outside";
+        QVERIFY(RemoteCache::pathFor(row).isEmpty());
+        row.remote = "Nextcloud";
+        for (const QString &name : QStringList{"first", "second", "third"}) {
+            row.remotePath = name;
+            QFile file(RemoteCache::pathFor(row));
+            QVERIFY(QDir().mkpath(QFileInfo(file).path()));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(QByteArray(8, 'x')), 8);
+            QVERIFY(file.setFileTime(QDateTime::fromSecsSinceEpoch(name == "first" ? 1000000 : 2000000), QFileDevice::FileAccessTime));
+        }
+        QCOMPARE(RemoteCache::usage().bytes, 24);
+        row.remotePath = "first";
+        QVERIFY(!RemoteCache::lookup(row).isEmpty());
+        RemoteCache::trim(16, RemoteCache::pathFor(row));
+        QCOMPARE(RemoteCache::usage().files, 2);
+        RemoteCache::trim(8);
+        QCOMPARE(RemoteCache::usage().files, 1);
+        QVERIFY(!RemoteCache::lookup(row).isEmpty());
+
+        OptionsDialog options({});
+        auto *search = options.findChild<QLineEdit *>("settingsSearch");
+        auto *limit = options.findChild<QSpinBox *>("remoteCacheMB");
+        auto *clear = options.findChild<QPushButton *>("clearRemoteCache");
+        QVERIFY(search && limit && clear);
+        options.showPage("Keyboard");
+        search->setText("remote cache");
+        QCOMPARE(options.currentPage(), "General");
+        QCOMPARE(limit->value(), 2048);
+        limit->setValue(128);
+        QVERIFY(options.apply());
+        QCOMPARE(OptionsDialog::remoteCacheLimit(), 128 * 1024 * 1024);
+        options.restorePageDefaults();
+        QCOMPARE(limit->value(), 2048);
+        QVERIFY(options.apply());
+        clear->click();
+        QCOMPARE(RemoteCache::usage().files, 0);
+        QVERIFY(!clear->isEnabled());
+    }
+
     void cleanupTestCase()
     {
         delete m_win;
-        m_daemon.terminate();
-        m_daemon.waitForFinished();
+        if (m_daemon.state() != QProcess::NotRunning) {
+            m_daemon.terminate();
+            m_daemon.waitForFinished();
+        }
     }
 };
 

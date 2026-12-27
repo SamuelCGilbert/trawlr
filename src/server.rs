@@ -24,10 +24,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::index::{Index, Touched, F_DIR, F_SYMLINK, NONE};
+use crate::index::{Index, Touched, F_DIR, F_REMOTE, F_SYMLINK, NONE, SEP};
 use crate::indexer::{Msg, Shared};
 use crate::query::{self, Compiled, QueryOpts, Sort};
-use crate::index::SEP;
+use crate::remote;
 use crate::util::lossy;
 #[cfg(unix)]
 use crate::{info, warn};
@@ -136,7 +136,8 @@ struct Request {
     sort: String,
     desc: bool,
     case: bool,
-    path: bool,
+    /// `bool` for `op: "query"` (match full path), or `string` for `op: "download"` (remote-relative file path).
+    path: serde_json::Value,
     regex: bool,
     word: bool,
     offset: u64,
@@ -145,6 +146,8 @@ struct Request {
     exclude: Vec<String>,
     deep: bool,
     rebuild: bool,
+    /// Remote source name for `op: "download"`.
+    remote: String,
 }
 
 #[derive(Serialize)]
@@ -168,12 +171,25 @@ struct Row {
     /// text fields above are therefore approximate.
     #[serde(skip_serializing_if = "Option::is_none")]
     raw: Option<String>,
+    /// Remote source name (e.g. "Nextcloud"), omitted for local files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
+    /// Relative POSIX path inside the remote source, omitted for local files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpath: Option<String>,
+    /// Resolved local path if `local_path` is configured on this remote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local: Option<String>,
+    /// Web URL for opening the item or folder in a browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<String>,
 }
 
-fn rows(idx: &Index, ids: &[u32]) -> Vec<Row> {
+fn rows(sh: &Shared, idx: &Index, ids: &[u32]) -> Vec<Row> {
     let mut out = Vec::with_capacity(ids.len());
     let mut last_parent = NONE;
     let mut parent_path: Vec<u8> = Vec::new();
+    let mut last_root = NONE;
     for &id in ids {
         if id >= idx.len() {
             continue;
@@ -181,15 +197,17 @@ fn rows(idx: &Index, ids: &[u32]) -> Vec<Row> {
         let p = idx.parent(id);
         if p != last_parent {
             parent_path = if p == NONE { Vec::new() } else { idx.path_of(p) };
+            last_root = if p == NONE { id } else { idx.root_of(p) };
             last_parent = p;
         }
         let name = idx.orig_name(id);
         let f = idx.flags(id);
-        // The folder a top-level entry is in is shown as `/`, or as `C:\\`.
+        let is_remote = f & F_REMOTE != 0;
+        // The folder a top-level entry is in is shown as `/`, `C:\`, or `Nextcloud:/`.
         let mut drive = Vec::new();
         let shown: &[u8] = if parent_path.is_empty() && p != NONE {
             b"/"
-        } else if cfg!(windows) && parent_path.ends_with(b":") {
+        } else if (cfg!(windows) || is_remote) && parent_path.ends_with(b":") {
             drive.extend_from_slice(&parent_path);
             drive.push(SEP);
             &drive
@@ -204,7 +222,42 @@ fn rows(idx: &Index, ids: &[u32]) -> Vec<Row> {
         } else {
             None
         };
-        out.push(Row { n: lossy(name), p: lossy(shown), s: idx.file_size(id), m: idx.mtime(id), d: f & F_DIR != 0, l: f & F_SYMLINK != 0, gone: idx.is_dead(id), raw });
+        let (remote_name, rpath, local, web) = if is_remote && last_root != NONE {
+            let root_bytes = idx.orig_name(last_root);
+            if let Some(rcfg) = sh.remotes.by_root_name(root_bytes) {
+                let name_str = lossy(name);
+                let parent_rel = if parent_path.len() > root_bytes.len() && parent_path.starts_with(root_bytes) {
+                    let tail = &parent_path[root_bytes.len()..];
+                    let tail = tail.strip_prefix(&[SEP]).unwrap_or(tail);
+                    let s = lossy(tail);
+                    if cfg!(windows) { s.replace('\\', "/") } else { s }
+                } else {
+                    String::new()
+                };
+                let rel = if parent_rel.is_empty() { name_str } else { format!("{parent_rel}/{name_str}") };
+                let loc = remote::local_path_for(rcfg, &rel);
+                let web_u = remote::web_url(rcfg, &rel, f & F_DIR != 0);
+                (Some(rcfg.name.clone()), Some(rel), loc, Some(web_u))
+            } else {
+                (None, None, None, None)
+            }
+        } else {
+            (None, None, None, None)
+        };
+        out.push(Row {
+            n: lossy(name),
+            p: lossy(shown),
+            s: idx.file_size(id),
+            m: idx.mtime(id),
+            d: f & F_DIR != 0,
+            l: f & F_SYMLINK != 0,
+            gone: idx.is_dead(id),
+            raw,
+            remote: remote_name,
+            rpath,
+            local,
+            web,
+        });
     }
     out
 }
@@ -234,6 +287,10 @@ pub fn status(sh: &Shared) -> serde_json::Value {
     // What is indexed and how it is watched differs per system.
     if let Some(map) = v.as_object_mut() {
         crate::indexer::status_details(sh, map);
+        let remotes = sh.remotes.status_json();
+        if !remotes.is_empty() {
+            map.insert("remotes".into(), json!(remotes));
+        }
     }
     v
 }
@@ -319,7 +376,7 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
             "status" => status(&sh),
             "query" => {
                 let t0 = Instant::now();
-                let opts = QueryOpts { case: req.case, path: req.path, regex: req.regex, word: req.word };
+                let opts = QueryOpts { case: req.case, path: req.path.as_bool().unwrap_or(false), regex: req.regex, word: req.word };
                 let idx = sh.index.read();
                 match query::compile(&req.q, opts, &idx).map(|c| c.excluding(&req.exclude, &idx)) {
                     Err(e) => json!({"qid": req.qid, "error": e}),
@@ -335,7 +392,7 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                         results = ids;
                         epoch = idx.epoch;
                         qid = req.qid;
-                        let page = rows(&idx, window(&results, req.offset, req.limit.max(1)));
+                        let page = rows(&sh, &idx, window(&results, req.offset, req.limit.max(1)));
                         drop(idx);
                         json!({
                             "qid": qid,
@@ -353,9 +410,48 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                 if req.qid != qid || epoch != idx.epoch {
                     json!({"qid": req.qid, "stale": true})
                 } else {
-                    let page = rows(&idx, window(&results, req.offset, req.limit.max(1)));
+                    let page = rows(&sh, &idx, window(&results, req.offset, req.limit.max(1)));
                     drop(idx);
                     json!({"qid": qid, "offset": req.offset, "rows": page})
+                }
+            }
+            "download" => {
+                let rel_path = req.path.as_str().unwrap_or("");
+                match sh.remotes.open_download(&req.remote, rel_path) {
+                    Ok(mut dl) => {
+                        // Detach from async change notifications before switching
+                        // this connection to a raw binary stream.
+                        session.dead.store(true, Ordering::Relaxed);
+                        let mut hdr = json!({"ok": true});
+                        if let Some(m) = hdr.as_object_mut() {
+                            if let Some(s) = dl.size {
+                                m.insert("size".into(), json!(s));
+                            }
+                            if let Some(t) = dl.mtime {
+                                m.insert("mtime".into(), json!(t));
+                            }
+                        }
+                        let mut line = serde_json::to_vec(&hdr).unwrap_or_default();
+                        line.push(b'\n');
+                        let mut out = session.out.lock();
+                        if out.write_all(&line).is_ok() {
+                            let mut buf = [0u8; 64 * 1024];
+                            loop {
+                                match dl.reader.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if out.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = out.flush();
+                        }
+                        break;
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
                 }
             }
             "rescan" => {

@@ -22,6 +22,7 @@ use super::volumes::{self, SavedFs};
 use crate::config::Settings;
 use crate::db;
 use crate::index::{Index, Touched, F_ROOT, F_SYMLINK, SEP};
+use crate::remote::{self, RemoteManager, SyncBatch};
 use crate::server::{self, SessionShared};
 use crate::util::{clamp_mtime, lower_into, now_ns};
 use crate::{info, warn};
@@ -38,6 +39,7 @@ pub enum Msg {
     /// A journal lost records the index had not seen yet.
     JournalLost { vol: u16, gen: u64 },
     Rescan { deep: bool, rebuild: bool },
+    RemoteSync(SyncBatch),
     Shutdown,
 }
 
@@ -51,6 +53,7 @@ pub struct VolStatus {
 pub struct Shared {
     pub settings: Arc<Settings>,
     pub index: RwLock<Index>,
+    pub remotes: Arc<RemoteManager>,
     pub state: AtomicU8,
     pub sessions: Mutex<Vec<Arc<SessionShared>>>,
     pub tx: SyncSender<Msg>,
@@ -63,9 +66,11 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(settings: Arc<Settings>, tx: SyncSender<Msg>) -> Shared {
+        let remotes = RemoteManager::new(settings.clone());
         Shared {
             settings,
             index: RwLock::new(Index::new()),
+            remotes,
             state: AtomicU8::new(ST_STARTING),
             sessions: Mutex::new(Vec::new()),
             tx,
@@ -435,6 +440,7 @@ impl Indexer {
         sh.state.store(ST_READY, Ordering::Relaxed);
         server::notify_all(&sh);
         self.save(false);
+        sh.remotes.trigger_poll(true);
     }
 
     /// Fill in a folder that turned up without the journal describing its
@@ -682,7 +688,7 @@ impl Indexer {
             merge_perm(&sh);
         }
         let fs = self.vols.iter().map(|v| SavedFs { drive: v.drive(), serial: v.ntfs.serial, journal_id: v.journal.id, next_usn: v.applied }).collect();
-        let meta = db::Meta { saved_at_ns: now_ns(), clean, boot_id: String::new(), fingerprint: sh.settings.fingerprint(), fs };
+        let meta = db::Meta { saved_at_ns: now_ns(), clean, boot_id: String::new(), fingerprint: sh.settings.fingerprint(), fs, remotes: sh.remotes.saved() };
         let idx = sh.index.read();
         match db::save(&sh.settings.db, &idx, &meta) {
             Ok(bytes) => info!("saved index ({} entries, {} MB on disk) in {:.1}s", idx.live_count(), bytes >> 20, t0.elapsed().as_secs_f64()),
@@ -716,7 +722,7 @@ impl Indexer {
             return false;
         }
         // Each drive is a root of the index; one without is not a whole index.
-        if idx.roots().len() != self.vols.len() {
+        if idx.roots().iter().filter(|&&r| !idx.is_remote(r)).count() != self.vols.len() {
             warn!("the saved index is incomplete; rebuilding it");
             return false;
         }
@@ -724,6 +730,7 @@ impl Indexer {
             v.applied = s.next_usn;
         }
         info!("loaded saved index ({} entries); catching up from the change journals", idx.live_count());
+        sh.remotes.restore_saved(meta.remotes, &idx);
         replace_index(&sh, idx);
         true
     }
@@ -740,6 +747,8 @@ impl Indexer {
         } else {
             self.full_scan();
         }
+        let tx = self.sh.tx.clone();
+        self.sh.remotes.start(move |batch| tx.send(Msg::RemoteSync(batch)).is_ok());
     }
 
     fn housekeeping(&mut self) {
@@ -779,8 +788,32 @@ impl Indexer {
                     self.full_scan();
                 }
             }
-            Msg::Rescan { .. } => self.full_scan(),
-            Msg::Shutdown => self.shutdown = true,
+            Msg::Rescan { rebuild: true, .. } => self.full_scan(),
+            Msg::Rescan { .. } => {
+                self.full_scan();
+            }
+            Msg::RemoteSync(batch) => self.apply_remote(batch),
+            Msg::Shutdown => {
+                self.sh.remotes.stop();
+                self.shutdown = true;
+            }
+        }
+    }
+
+    fn apply_remote(&mut self, batch: SyncBatch) {
+        let sh = self.sh.clone();
+        let remote_idx = batch.remote_idx;
+        let mut touched = Touched::default();
+        let (files, folders) = {
+            let mut idx = sh.index.write();
+            remote::apply_sync(&mut idx, batch, &mut touched)
+        };
+        sh.remotes.update_counts(remote_idx, files, folders);
+        if !touched.is_empty() {
+            merge_perm(&sh);
+            self.unsaved = true;
+            self.last_change = Instant::now();
+            server::notify_changed(&sh, &touched);
         }
     }
 
@@ -839,6 +872,7 @@ impl Indexer {
                 self.housekeeping();
             }
         }
+        self.sh.remotes.stop();
         self.stop_readers();
         let mut rest = Vec::new();
         while let Ok(m) = self.rx.try_recv() {

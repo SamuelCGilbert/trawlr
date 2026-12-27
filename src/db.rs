@@ -11,7 +11,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::{DirInfo, Index, NONE};
+use crate::index::{DirInfo, Index, F_REMOTE, NONE, REMOTE_FS_BASE};
+use crate::remote::SavedRemote;
 use crate::SavedFs;
 
 const MAGIC: &[u8; 8] = b"EVRYIDX1";
@@ -25,6 +26,7 @@ pub struct Meta {
     /// Roots, excludes and filesystem types the index was built with.
     pub fingerprint: String,
     pub fs: Vec<SavedFs>,
+    pub remotes: Vec<SavedRemote>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +46,8 @@ struct Header {
     boot_id: String,
     fingerprint: String,
     fs: Vec<SavedFs>,
+    #[serde(default)]
+    remotes: Vec<SavedRemote>,
 }
 
 trait Pod: Copy + Default {}
@@ -105,6 +109,7 @@ pub fn save(path: &Path, idx: &Index, meta: &Meta) -> io::Result<u64> {
         boot_id: meta.boot_id.clone(),
         fingerprint: meta.fingerprint.clone(),
         fs: meta.fs.clone(),
+        remotes: meta.remotes.clone(),
     };
     let hjson = serde_json::to_vec(&header).map_err(io::Error::other)?;
 
@@ -173,7 +178,7 @@ pub fn load(path: &Path) -> io::Result<(Index, Meta)> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let hlen = u32::from_le_bytes(len) as usize;
-    if hlen > 16 << 20 {
+    if hlen > 64 << 20 {
         return Err(bad("header"));
     }
     let mut hjson = vec![0u8; hlen];
@@ -219,7 +224,11 @@ pub fn load(path: &Path) -> io::Result<(Index, Meta)> {
                 && (p == NONE || ((p as usize) < n && idx.flags[p as usize] & crate::index::F_DIR != 0))
                 && (!dir || ((idx.size[i] as usize) < nd && d_entry[idx.size[i] as usize] == i as u32))
         })
-        && (0..nd).all(|s| (d_entry[s] as usize) < n && d_hoff[s] as usize + d_hlen[s] as usize <= idx.handles.len() && (d_fs[s] as usize) < fs_count.max(1))
+        && (0..nd).all(|s| {
+            (d_entry[s] as usize) < n
+                && d_hoff[s] as usize + d_hlen[s] as usize <= idx.handles.len()
+                && (d_fs[s] >= REMOTE_FS_BASE || idx.flags[d_entry[s] as usize] & F_REMOTE != 0 || (d_fs[s] as usize) < fs_count.max(1))
+        })
         && idx.orig_id.windows(2).all(|w| w[0] < w[1])
         && idx.orig_id.iter().all(|&i| (i as usize) < n && idx.flags[i as usize] & crate::index::F_ORIG != 0)
         && idx.orig_off.iter().all(|&o| (o as usize) < idx.orig.len())
@@ -234,7 +243,7 @@ pub fn load(path: &Path) -> io::Result<(Index, Meta)> {
 
     idx.dirs = (0..nd).map(|s| DirInfo { entry: d_entry[s], fs: d_fs[s], h_len: d_hlen[s], h_off: d_hoff[s], mtime_ns: d_mtime[s], children: Vec::new() }).collect();
     idx.rebuild_derived();
-    Ok((idx, Meta { saved_at_ns: h.saved_at_ns, clean: h.clean, boot_id: h.boot_id, fingerprint: h.fingerprint, fs: h.fs }))
+    Ok((idx, Meta { saved_at_ns: h.saved_at_ns, clean: h.clean, boot_id: h.boot_id, fingerprint: h.fingerprint, fs: h.fs, remotes: h.remotes }))
 }
 
 #[cfg(test)]
@@ -242,7 +251,7 @@ mod tests {
     use super::*;
 
     fn meta() -> Meta {
-        Meta { saved_at_ns: 0, clean: true, boot_id: String::new(), fingerprint: String::new(), fs: Vec::new() }
+        Meta { saved_at_ns: 0, clean: true, boot_id: String::new(), fingerprint: String::new(), fs: Vec::new(), remotes: Vec::new() }
     }
 
     fn header(entries: u64) -> Header {
@@ -262,6 +271,7 @@ mod tests {
             boot_id: String::new(),
             fingerprint: String::new(),
             fs: Vec::new(),
+            remotes: Vec::new(),
         }
     }
 

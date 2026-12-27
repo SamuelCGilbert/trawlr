@@ -1,5 +1,6 @@
 #include "optionsdialog.h"
 #include "platform.h"
+#include "remotedownload.h"
 #include "terminal.h"
 #include "theme.h"
 
@@ -25,12 +26,16 @@
 #include <QRadioButton>
 #include <QSettings>
 #include <QShortcut>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QTextDocumentFragment>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 static const QString kMultiple = QStringLiteral("general/allowMultipleWindows");
+static const QString kCacheLimit = QStringLiteral("general/remoteCacheMB");
+static constexpr int kDefaultCacheMB = 2048;
+static constexpr qint64 kMB = 1024 * 1024;
 static const QString kTray = QStringLiteral("general/trayIcon");
 static const QString kClearOnShow = QStringLiteral("general/clearSearchOnShow");
 static const QString kTheme = QStringLiteral("view/theme");
@@ -86,6 +91,11 @@ bool OptionsDialog::clearSearchOnShow()
 bool OptionsDialog::showTrayIcon()
 {
     return QSettings().value(kTray, true).toBool();
+}
+
+qint64 OptionsDialog::remoteCacheLimit()
+{
+    return qBound(64, QSettings().value(kCacheLimit, kDefaultCacheMB).toInt(), 65536) * kMB;
 }
 
 bool OptionsDialog::pathDoubleClickOpensFolder()
@@ -166,10 +176,11 @@ OptionsDialog::OptionsDialog(const QList<CommandInfo> &commands, QWidget *parent
     body->addWidget(leftWidget);
     body->addLayout(right, 1);
 
-    addPage(tr("General"), tr("settings preferences startup launch instance single windows tray notification area background double click path folder"), buildGeneralPage(), [this] {
+    addPage(tr("General"), tr("settings preferences startup launch instance single windows tray notification area background double click path folder nextcloud webdav remote file cache downloads clear cache size limit MB"), buildGeneralPage(), [this] {
         m_multiple->setChecked(false);
         m_tray->setChecked(true);
         m_pathClick->setCurrentIndex(0);
+        m_cacheLimit->setValue(kDefaultCacheMB);
     });
     addPage(tr("View"), tr("appearance theme colours colors dark mode light mode accent density compact rows menu bar columns column widths auto fit size contents"), buildViewPage(), [this] {
         m_theme->setCurrentIndex(0);
@@ -326,6 +337,37 @@ QWidget *OptionsDialog::buildGeneralPage()
     layout->addWidget(hintLabel(tr("Double-clicking anywhere else in a row opens the item. Hold Shift while double-clicking, "
                                    "or press Shift+Enter, to open it and then put this window out of the way."),
                                 page));
+    layout->addSpacing(14);
+    auto *cache = new QHBoxLayout;
+    auto *label = new QLabel(tr("Remote file cache limit"), page);
+    m_cacheLimit = new QSpinBox(page);
+    m_cacheLimit->setObjectName("remoteCacheMB");
+    m_cacheLimit->setRange(64, 65536);
+    m_cacheLimit->setSingleStep(64);
+    m_cacheLimit->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    m_cacheLimit->setSuffix(tr(" MB"));
+    m_cacheLimit->setValue(int(remoteCacheLimit() / kMB));
+    label->setBuddy(m_cacheLimit);
+    cache->addWidget(label);
+    cache->addWidget(m_cacheLimit);
+    cache->addStretch();
+    auto *clear = new QPushButton(page);
+    clear->setObjectName("clearRemoteCache");
+    clear->setToolTip(tr("Clear cached downloads from Nextcloud and WebDAV"));
+    auto updateUsage = [clear] {
+        const auto usage = RemoteCache::usage();
+        clear->setText(tr("Clear Cache (%1)").arg(QLocale().formattedDataSize(usage.bytes, 1, QLocale::DataSizeTraditionalFormat)));
+        clear->setEnabled(usage.files > 0);
+    };
+    updateUsage();
+    connect(clear, &QPushButton::clicked, this, [updateUsage] {
+        RemoteCache::clear();
+        updateUsage();
+    });
+    cache->addWidget(clear);
+    layout->addLayout(cache);
+    layout->addWidget(hintLabel(tr("When the cache fills up, Trawlr removes the least recently used downloads first. "
+                                   "Clearing the cache leaves the originals on the server."), page));
     layout->addStretch(1);
     return page;
 }
@@ -1039,6 +1081,10 @@ bool OptionsDialog::apply()
     QSettings s;
     s.setValue(kMultiple, m_multiple->isChecked());
     s.setValue(kTray, m_tray->isChecked());
+    const qint64 previousLimit = remoteCacheLimit();
+    s.setValue(kCacheLimit, m_cacheLimit->value());
+    if (remoteCacheLimit() < previousLimit)
+        RemoteCache::trim(remoteCacheLimit());
     if (m_autostart && m_autostart->isChecked() != Platform::startsAtLogin())
         Platform::setStartAtLogin(m_autostart->isChecked());
     s.setValue(QStringLiteral("general/pathDoubleClick"), m_pathClick->currentData().toString());

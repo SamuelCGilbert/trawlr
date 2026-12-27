@@ -16,6 +16,7 @@ class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QRadioButton;
+class QSpinBox;
 class QStackedWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -48,6 +49,7 @@ public:
     static bool allowMultipleWindows();
     static bool clearSearchOnShow();
     static bool showTrayIcon();
+    static qint64 remoteCacheLimit(); // bytes
     // Double-clicking in the Path column opens the containing folder (else the item).
     static bool pathDoubleClickOpensFolder();
     static QString theme(); // "system", "light" or "dark"
@@ -116,6 +118,7 @@ private:
     QCheckBox *m_multiple = nullptr;
     QCheckBox *m_tray = nullptr;
     QCheckBox *m_autostart = nullptr;
+    QSpinBox *m_cacheLimit = nullptr;
     QComboBox *m_pathClick = nullptr;
     QComboBox *m_terminal = nullptr;
     QLineEdit *m_terminalCustom = nullptr;

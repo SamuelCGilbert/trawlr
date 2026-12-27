@@ -2,6 +2,7 @@
 
 #include "fileops.h"
 #include "optionsdialog.h"
+#include "remotedownload.h"
 #include "resultstore.h"
 #include "icons.h"
 #include "resultsview.h"
@@ -16,6 +17,8 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDesktopServices>
+#include <QDir>
+#include <QDateTime>
 #include <QDialog>
 #include <QDrag>
 #include <QFile>
@@ -30,6 +33,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPointer>
+#include <QProgressBar>
 #include <QPalette>
 #include <QRegularExpression>
 #include <QSettings>
@@ -37,6 +41,7 @@
 #include <QStatusBar>
 #include <QSystemTrayIcon>
 #include <QWindow>
+#include <algorithm>
 #include <memory>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -128,6 +133,8 @@ MainWindow::MainWindow(const QString &initialSearch, QWidget *parent) : QMainWin
     m_notice = buildPrivacyNotice(central);
     layout->addWidget(header);
     layout->addWidget(m_notice);
+    m_downloadArea = new QVBoxLayout;
+    layout->addLayout(m_downloadArea);
     layout->addWidget(m_busy);
     layout->addWidget(m_view, 1);
     setCentralWidget(central);
@@ -886,17 +893,142 @@ void MainWindow::withSelection(int max, std::function<void(const QList<Row> &)> 
     });
 }
 
+static bool openWeb(const Row &row)
+{
+    const QUrl url(row.webUrl);
+    return (url.scheme() == "https" || url.scheme() == "http") && !url.host().isEmpty() && QDesktopServices::openUrl(url);
+}
+
 void MainWindow::openSelected(bool thenHide)
 {
     withSelection(50, [this, thenHide](const QList<Row> &rows) {
         if (rows.size() > 8
             && QMessageBox::question(this, tr("Open"), tr("Open %1 items?").arg(rows.size())) != QMessageBox::Yes)
             return;
-        for (const Row &r : rows)
-            QDesktopServices::openUrl(QUrl::fromLocalFile(r.path()));
-        if (thenHide)
+        const auto before = m_downloads.size();
+        bool opened = false;
+        for (const Row &r : rows) {
+            QString path = r.onDiskPath();
+            if (path.isEmpty() && r.isDir) {
+                if (openWeb(r))
+                    opened = true;
+                else
+                    statusBar()->showMessage(tr("No local folder or web link is available."), 5000);
+                continue;
+            }
+            if (path.isEmpty())
+                path = RemoteCache::lookup(r);
+            if (!path.isEmpty()) {
+                opened |= QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                continue;
+            }
+            const auto sameFile = [&r](const PendingOpen &pending) {
+                return pending.row.remote == r.remote && pending.row.remotePath == r.remotePath;
+            };
+            if (std::none_of(m_downloads.cbegin(), m_downloads.cend(), sameFile))
+                m_downloads.append({r, false});
+        }
+        if (m_downloads.size() > before) {
+            m_downloads.last().thenHide = thenHide;
+            if (before == 0)
+                startDownload();
+        } else if (opened && thenHide) {
             dismissAfterOpening();
+        }
     });
+}
+
+void MainWindow::startDownload()
+{
+    const Row row = m_downloads.first().row;
+    auto *box = new QFrame(centralWidget());
+    m_downloadBanner = box;
+    box->setObjectName("downloadBanner");
+    auto *layout = new QHBoxLayout(box);
+    layout->setContentsMargins(14, 8, 10, 8);
+    layout->setSpacing(12);
+    auto *icon = new QLabel(box);
+    icon->setPixmap(Icons::icon(Icons::Cloud, Icons::Accent).pixmap(22, 22));
+    layout->addWidget(icon);
+    auto *details = new QVBoxLayout;
+    details->setSpacing(5);
+    auto *line = new QHBoxLayout;
+    auto *name = new QLabel(box);
+    name->setTextFormat(Qt::PlainText);
+    name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    name->setText(tr("Downloading %1").arg(row.name));
+    name->setToolTip(row.path().toHtmlEscaped());
+    line->addWidget(name, 1);
+    auto *bytes = new QLabel(box);
+    bytes->setObjectName("hint");
+    line->addWidget(bytes);
+    details->addLayout(line);
+    auto *bar = new QProgressBar(box);
+    bar->setObjectName("downloadProgress");
+    bar->setAccessibleName(tr("Downloading %1").arg(row.name));
+    bar->setTextVisible(false);
+    bar->setFixedHeight(6);
+    bar->setRange(0, 0);
+    details->addWidget(bar);
+    layout->addLayout(details, 1);
+    auto *retry = new QPushButton(tr("Retry"), box);
+    retry->hide();
+    layout->addWidget(retry);
+    auto *cancel = new QPushButton(tr("Cancel"), box);
+    cancel->setObjectName("cancelDownload");
+    layout->addWidget(cancel);
+    m_downloadArea->addWidget(box);
+    auto *download = new RemoteDownloader(box);
+    connect(cancel, &QPushButton::clicked, this, [this, download] {
+        download->cancel();
+        advanceDownload(false);
+    });
+    connect(retry, &QPushButton::clicked, this, [this] {
+        m_downloadBanner->hide();
+        m_downloadBanner->deleteLater();
+        startDownload();
+    });
+    connect(download, &RemoteDownloader::progress, box, [bar, bytes](qint64 done, qint64 total) {
+        auto size = [](qint64 n) { return QLocale().formattedDataSize(n, 1, QLocale::DataSizeTraditionalFormat); };
+        if (total >= 0) {
+            bar->setRange(0, 1000);
+            bar->setValue(total ? int(1000.0 * done / total) : 1000);
+            bytes->setText(tr("%1 / %2").arg(size(done), size(total)));
+        } else {
+            bytes->setText(size(done));
+        }
+    });
+    connect(download, &RemoteDownloader::failed, box, [=](const QString &error) {
+        icon->setPixmap(Icons::icon(Icons::Warning).pixmap(22, 22));
+        name->setText(tr("Could not download %1").arg(row.name));
+        bar->hide();
+        bytes->hide();
+        auto *reason = new QLabel(box);
+        reason->setObjectName("hint");
+        reason->setTextFormat(Qt::PlainText);
+        reason->setWordWrap(true);
+        reason->setText(error);
+        details->addWidget(reason);
+        cancel->setText(tr("Dismiss"));
+        retry->show();
+    });
+    connect(download, &RemoteDownloader::finished, this, [this](const QString &path) {
+        RemoteCache::trim(OptionsDialog::remoteCacheLimit(), path);
+        advanceDownload(QDesktopServices::openUrl(QUrl::fromLocalFile(path)));
+    });
+    download->start(row);
+}
+
+void MainWindow::advanceDownload(bool opened)
+{
+    const bool thenHide = m_downloads.takeFirst().thenHide;
+    m_downloadBanner->hide();
+    m_downloadBanner->deleteLater();
+    m_downloadBanner = nullptr;
+    if (!m_downloads.isEmpty())
+        startDownload();
+    else if (opened && thenHide)
+        dismissAfterOpening();
 }
 
 void MainWindow::activate(int column, Qt::KeyboardModifiers mods)
@@ -933,7 +1065,11 @@ void MainWindow::openInTerminal()
     withSelection(1, [this](const QList<Row> &rows) {
         const Row &r = rows.first();
         QString error;
-        if (!Terminal::openIn(r.isDir ? r.path() : r.dir, &error))
+        const QString path = r.onDiskPath();
+        if (path.isEmpty())
+            return;
+        const QString parent = r.isRemote() ? QDir::toNativeSeparators(QFileInfo(path).path()) : r.dir;
+        if (!Terminal::openIn(r.isDir ? path : parent, &error))
             QMessageBox::warning(this, tr("Open in Terminal"), error);
     });
 }
@@ -943,32 +1079,59 @@ void MainWindow::runInTerminal()
     withSelection(1, [this](const QList<Row> &rows) {
         const Row &r = rows.first();
         QString error;
-        const bool ok = r.isDir ? Terminal::openIn(r.path(), &error) : Terminal::run(r.path(), &error);
+        const QString path = r.onDiskPath();
+        if (path.isEmpty())
+            return;
+        const bool ok = r.isDir ? Terminal::openIn(path, &error) : Terminal::run(path, &error);
         if (!ok)
             QMessageBox::warning(this, tr("Run in Terminal"), error);
     });
 }
 
-static QStringList pathsOf(const QList<Row> &rows)
+static QStringList localPaths(const QList<Row> &rows)
 {
     QStringList paths;
-    for (const Row &r : rows)
-        paths << r.path();
+    for (const Row &r : rows) {
+        const QString path = r.onDiskPath();
+        if (!path.isEmpty())
+            paths << path;
+    }
     return paths;
 }
 
 void MainWindow::openContainingFolder(bool thenHide)
 {
     withSelection(20, [this, thenHide](const QList<Row> &rows) {
-        Platform::showInFileManager(this, pathsOf(rows), rows.first().dir);
-        if (thenHide)
+        QStringList paths;
+        QString fallback;
+        bool opened = false;
+        for (const Row &r : rows) {
+            QString path = r.onDiskPath();
+            const QString parent = r.isRemote() ? QDir::toNativeSeparators(QFileInfo(r.localPath).path()) : r.dir;
+            if (path.isEmpty() && !r.localPath.isEmpty() && QFileInfo(parent).isDir())
+                path = parent;
+            if (!path.isEmpty()) {
+                if (paths.isEmpty())
+                    fallback = parent;
+                paths << path;
+            } else {
+                opened |= openWeb(r);
+            }
+        }
+        if (!paths.isEmpty())
+            Platform::showInFileManager(this, paths, fallback);
+        if (thenHide && (opened || !paths.isEmpty()))
             dismissAfterOpening();
     });
 }
 
 void MainWindow::showProperties()
 {
-    withSelection(20, [this](const QList<Row> &rows) { Platform::showProperties(this, pathsOf(rows)); });
+    withSelection(20, [this](const QList<Row> &rows) {
+        const QStringList paths = localPaths(rows);
+        if (!paths.isEmpty())
+            Platform::showProperties(this, paths);
+    });
 }
 
 static QMimeData *mimeFor(const QList<Row> &rows)
@@ -976,11 +1139,16 @@ static QMimeData *mimeFor(const QList<Row> &rows)
     QList<QUrl> urls;
     QStringList paths;
     for (const Row &r : rows) {
-        urls << QUrl::fromLocalFile(r.path());
-        paths << r.path();
+        QString path = r.onDiskPath();
+        if (path.isEmpty() && !r.isDir)
+            path = RemoteCache::lookup(r);
+        if (!path.isEmpty())
+            urls << QUrl::fromLocalFile(path);
+        paths << (path.isEmpty() ? r.path() : path);
     }
     auto *mime = new QMimeData;
-    mime->setUrls(urls);
+    if (!urls.isEmpty())
+        mime->setUrls(urls);
     mime->setText(paths.join(QLatin1Char('\n')));
     return mime;
 }
@@ -999,8 +1167,10 @@ void MainWindow::copyPaths(bool namesOnly)
 {
     withSelection(100000, [namesOnly](const QList<Row> &rows) {
         QStringList out;
-        for (const Row &r : rows)
-            out << (namesOnly ? r.name : r.path());
+        for (const Row &r : rows) {
+            const QString value = namesOnly ? r.name : r.onDiskPath();
+            out << (value.isEmpty() ? r.path() : value);
+        }
         QApplication::clipboard()->setText(out.join(QLatin1Char('\n')));
     });
 }
@@ -1013,16 +1183,19 @@ void MainWindow::trashSelected()
     if (m_search->hasFocus() && !k.isEmpty() && k[0].keyboardModifiers() == Qt::NoModifier)
         return;
     withSelection(10000, [this](const QList<Row> &rows) {
-        const QString what = rows.size() == 1 ? tr("Move “%1” to the trash?").arg(rows.first().name) : tr("Move %1 items to the trash?").arg(rows.size());
+        const QStringList paths = localPaths(rows);
+        if (paths.isEmpty())
+            return;
+        const QString what = paths.size() == 1 ? tr("Move “%1” to the trash?").arg(QFileInfo(paths.first()).fileName()) : tr("Move %1 items to the trash?").arg(paths.size());
         if (QMessageBox::question(this, tr("Move to Trash"), what, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) != QMessageBox::Yes)
             return;
         QStringList failed;
-        for (const Row &r : rows)
-            if (!QFile::moveToTrash(r.path()))
-                failed << r.path();
+        for (const QString &path : paths)
+            if (!QFile::moveToTrash(path))
+                failed << path;
         if (!failed.isEmpty())
             QMessageBox::warning(this, tr("Move to Trash"),
-                                 tr("%1 of %2 items could not be moved to the trash, for example:\n%3").arg(failed.size()).arg(rows.size()).arg(failed.first()));
+                                 tr("%1 of %2 items could not be moved to the trash, for example:\n%3").arg(failed.size()).arg(paths.size()).arg(failed.first()));
     });
 }
 
@@ -1035,18 +1208,20 @@ void MainWindow::renameItem(const Row &row, const QString &newName)
 {
     Row renamed = row;
     renamed.name = newName;
-    const QString from = row.path();
-    const QString to = renamed.path();
+    const QString from = row.onDiskPath();
+    if (from.isEmpty())
+        return;
+    const QString to = row.isRemote() ? QDir::toNativeSeparators(QFileInfo(from).dir().filePath(newName)) : renamed.path();
     QString error = FileOps::invalidNameReason(newName);
     if (error.isEmpty() && FileOps::rename(from, to, &error)) {
-        m_view->noteRenamed(from, to);
+        m_view->noteRenamed(row.path(), renamed.path());
         updateStatusBar();
         return;
     }
     // Straight back to the name to fix it, unless the user has moved on
     // (clicked another row, or out of the list).
     const Row *cur = m_store->cached(m_view->currentRow());
-    const bool again = m_view->hasFocus() && cur && cur->path() == from && m_view->selection().count() == 1;
+    const bool again = m_view->hasFocus() && cur && cur->path() == row.path() && m_view->selection().count() == 1;
     QMessageBox::warning(this, tr("Rename"), tr("“%1” could not be renamed to “%2”.\n\n%3").arg(row.name, newName, error));
     if (again) {
         m_view->setFocus();
@@ -1072,13 +1247,25 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
         {"file.rename", "file.trash", "file.properties"},
     };
     QMenu menu(this);
+    const Row item = m_view->loadedSelection(1).value(0);
+    const bool remoteOnly = item.isRemote() && m_view->selection().count() == 1 && item.onDiskPath().isEmpty();
     for (const QStringList &group : groups) {
         if (!menu.isEmpty())
             menu.addSeparator();
-        for (const QString &id : group)
+        for (const QString &id : group) {
+            if (remoteOnly && (id == "file.rename" || id == "file.trash" || id == "file.properties"
+                               || id == "file.openTerminal" || id == "file.runTerminal"))
+                continue;
             for (const Command &c : std::as_const(m_commands))
                 if (c.id == id)
                     menu.addAction(c.action);
+            if (item.isRemote() && !item.webUrl.isEmpty()) {
+                if (id == "file.openFolder")
+                    menu.addAction(Icons::icon(Icons::Cloud), tr("Open in Browser"), this, [item] { openWeb(item); });
+                if (id == "file.copyPath")
+                    menu.addAction(tr("Copy Web Link"), this, [item] { QApplication::clipboard()->setText(item.webUrl); });
+            }
+        }
     }
     addExcludeMenu(&menu);
     menu.exec(globalPos);
@@ -1238,6 +1425,22 @@ void MainWindow::showIndexStatus(const QJsonObject &s)
         html += QStringLiteral("<tr><td><b>%1</b></td><td>%2</td><td>%3</td></tr>").arg(f.value("mount").toString().toHtmlEscaped(), f.value("type").toString(), how);
     }
     html += QStringLiteral("</table>");
+    const QJsonArray remotes = s.value("remotes").toArray();
+    if (!remotes.isEmpty())
+        html += tr("<h3>Remote sources</h3>");
+    for (const auto &value : remotes) {
+        const QJsonObject remote = value.toObject();
+        const qint64 sync = remote.value("last_sync").toInteger();
+        const QString when = sync > 0 ? loc.toString(QDateTime::fromSecsSinceEpoch(sync), QLocale::ShortFormat) : tr("Never");
+        html += tr("<p><b>%1</b> · %2<br>%3<br>%4 files and %5 folders · Last sync: %6")
+                    .arg(remote.value("name").toString().toHtmlEscaped(), remote.value("state").toString().toHtmlEscaped(),
+                         remote.value("url").toString().toHtmlEscaped(), loc.toString(remote.value("files").toInteger()),
+                         loc.toString(remote.value("folders").toInteger()), when.toHtmlEscaped());
+        const QString error = remote.value("error").toString();
+        if (!error.isEmpty())
+            html += QStringLiteral("<br>") + error.toHtmlEscaped();
+        html += QStringLiteral("</p>");
+    }
     html += tr("<p>%1 change events handled since the service started.</p>").arg(loc.toString(qint64(s.value("events").toDouble())));
     const qint64 unwatched = qint64(s.value("unwatched_folders").toDouble());
     if (unwatched > 0)

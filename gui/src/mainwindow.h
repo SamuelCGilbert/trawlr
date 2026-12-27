@@ -15,6 +15,7 @@ class QMenu;
 class QLineEdit;
 class QHBoxLayout;
 class QToolButton;
+class QVBoxLayout;
 class BusyBar;
 class ResultStore;
 class ResultsView;
@@ -81,6 +82,8 @@ private:
 
     // With `thenHide`, the window goes out of the way once the item is open.
     void openSelected(bool thenHide = false);
+    void startDownload();
+    void advanceDownload(bool opened);
     void openContainingFolder(bool thenHide = false);
     void activate(int column, Qt::KeyboardModifiers mods);
     void openAndHide();
@@ -113,6 +116,13 @@ private:
     QLabel *m_timeLabel;
     StatusPill *m_pill;
     QWidget *m_notice = nullptr;
+    struct PendingOpen {
+        Row row;
+        bool thenHide;
+    };
+    QList<PendingOpen> m_downloads;
+    QVBoxLayout *m_downloadArea;
+    QWidget *m_downloadBanner = nullptr;
     bool m_noticeDismissed = false;
     QAction *m_showMenuBar = nullptr;
     QAction *m_autoFitColumns = nullptr;

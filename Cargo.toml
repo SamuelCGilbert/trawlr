@@ -32,6 +32,9 @@ toml = "0.8"
 parking_lot = "0.12"
 zstd = { version = "0.13", features = ["zstdmt"] }
 hashbrown = "0.15"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+quick-xml = "0.41"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

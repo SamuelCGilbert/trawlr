@@ -15,6 +15,7 @@ pub mod db;
 pub mod index;
 pub mod peer;
 pub mod query;
+pub mod remote;
 pub mod server;
 
 #[cfg(target_os = "linux")]

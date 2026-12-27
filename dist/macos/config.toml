@@ -22,3 +22,14 @@ allowed_groups = ["admin"]
 
 # Network and other volume types to index too (local disks always are).
 # extra_fs_types = ["smbfs"]
+
+# Remote file stores (Nextcloud or WebDAV), indexed alongside local disks.
+# [[remote]]
+# name = "Nextcloud"
+# kind = "nextcloud"
+# url = "https://cloud.example.com"
+# username = "alice"
+# password_file = "/Library/Application Support/Trawlr/nextcloud.pass"
+# local_path = "/Users/alice/Nextcloud"
+# exclude = ["Photos/Trash"]
+# poll_interval_seconds = 60

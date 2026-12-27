@@ -25,3 +25,14 @@ allowed_groups = ["Administrators", "trawlr"]
 # How often the index is saved while it has unsaved changes. It is also
 # saved when the service stops.
 #save_interval_minutes = 360
+
+# Remote file stores (Nextcloud or WebDAV), indexed alongside local drives.
+#[[remote]]
+#name = "Nextcloud"
+#kind = "nextcloud"                              # "nextcloud" (default) or "webdav"
+#url = "https://cloud.example.com"
+#username = "alice"
+#password_file = 'C:\ProgramData\Trawlr\nextcloud.pass'
+#local_path = 'C:\Users\alice\Nextcloud'         # optional sync/mount folder
+#exclude = ["Photos/Trash"]
+#poll_interval_seconds = 60

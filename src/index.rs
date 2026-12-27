@@ -36,6 +36,11 @@ pub const F_ROOT: u8 = 16;
 /// A directory we list as an entry but never descend into: a mount point of a
 /// filesystem that is not indexed, or a second view of one that already is.
 pub const F_NOSCAN: u8 = 32;
+/// An entry indexed from a remote source (e.g. Nextcloud / WebDAV) rather than
+/// a local disk.
+pub const F_REMOTE: u8 = 64;
+/// `DirInfo::fs` values at or above this belong to configured remote sources.
+pub const REMOTE_FS_BASE: u16 = 0x8000;
 
 pub struct DirInfo {
     /// Entry id of this directory, or `NONE` when the slot is free.
@@ -185,6 +190,21 @@ impl Index {
     #[inline]
     pub fn is_dead(&self, i: u32) -> bool {
         self.flags[i as usize] & F_DEAD != 0
+    }
+    #[inline]
+    pub fn is_remote(&self, i: u32) -> bool {
+        self.flags[i as usize] & F_REMOTE != 0
+    }
+    /// The root entry id that `id` lies beneath (or `id` itself if it is a root).
+    pub fn root_of(&self, mut id: u32) -> u32 {
+        while id != NONE {
+            let p = self.parent[id as usize];
+            if p == NONE {
+                return id;
+            }
+            id = p;
+        }
+        NONE
     }
     #[inline]
     pub fn parent(&self, i: u32) -> u32 {
@@ -454,6 +474,14 @@ impl Index {
         id
     }
 
+    pub fn add_remote_root(&mut self, name: &[u8], fs: u16) -> u32 {
+        let mut lower = Vec::new();
+        lower_into(name, &mut lower);
+        let id = self.add_dir(NONE, name, &lower, F_ROOT | F_REMOTE, 0, fs, b"", true);
+        self.roots.push(id);
+        id
+    }
+
     /// Restore name order in a directory after bulk `add_*(.., sorted = false)`.
     pub fn finish_children(&mut self, dir: u32) {
         let slot = self.dir_slot(dir);
@@ -534,7 +562,7 @@ impl Index {
             self.detach_child(old_parent, id);
         }
         let slot = self.size[id as usize] as usize;
-        let keep = self.flags[id as usize] & (F_DIR | F_NOSCAN);
+        let keep = self.flags[id as usize] & (F_DIR | F_NOSCAN | F_REMOTE);
         let mtime = self.mtime[id as usize];
         let new_id = self.push_entry(new_parent, name, lower, keep, slot as u64, mtime);
         self.dirs[slot].entry = new_id;

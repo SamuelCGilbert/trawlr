@@ -14,6 +14,7 @@ enum Glyph {
     Search,
     Close,
     Menu,
+    Cloud,
     Folder,
     File,
     Check,

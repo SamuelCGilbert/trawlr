@@ -1,5 +1,7 @@
 #include "resultstore.h"
 
+#include <QDir>
+
 ResultStore::ResultStore(Client *client, QObject *parent) : QObject(parent), m_client(client)
 {
     connect(client, &Client::connectedChanged, this, [this](bool up) {
@@ -154,11 +156,24 @@ void ResultStore::renameLoaded(const QString &oldPath, const QString &newPath)
         for (Row &r : *it) {
             if (r.name == oldName && r.path() == oldPath) {
                 r.name = newName;
-                changed = true;
             } else if (r.dir == oldPath || r.dir.startsWith(inside)) {
                 r.dir = newPath + r.dir.mid(oldPath.size());
-                changed = true;
+            } else {
+                continue;
             }
+            if (r.isRemote()) {
+                // Keep the mounted copy usable until the next remote sync.
+                // Only the daemon knows the new provider-specific web link.
+                const QString relative = r.path().mid(r.remote.size() + 2); // skip "name:/"
+                // A mount may have a different prefix from the display path.
+                const auto tail = r.path().size() - newPath.size();
+                const auto offset = r.localPath.size() - tail - oldName.size();
+                if (offset >= 0 && r.localPath.mid(offset, oldName.size()) == oldName)
+                    r.localPath.replace(offset, oldName.size(), newName);
+                r.remotePath = QDir::fromNativeSeparators(relative);
+                r.webUrl.clear();
+            }
+            changed = true;
         }
     }
     if (changed && m_total > 0)

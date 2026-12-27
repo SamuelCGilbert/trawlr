@@ -40,3 +40,17 @@ allowed_groups = ["sudo", "wheel", "admin", "trawlr"]
 
 # Threads used to walk the disk. Default: twice the number of CPUs.
 #scan_threads = 8
+
+# Remote file stores (Nextcloud or WebDAV), indexed alongside local disks.
+# On Linux, trawlrd's systemd unit blocks network access by default; to use
+# [[remote]] in system mode, install the drop-in dist/trawlrd-remote.conf into
+# /etc/systemd/system/trawlrd.service.d/remote.conf and reload systemd.
+#[[remote]]
+#name = "Nextcloud"
+#kind = "nextcloud"                           # "nextcloud" (default) or "webdav"
+#url = "https://cloud.example.com"
+#username = "alice"
+#password_file = "/etc/trawlrd/nextcloud.pass" # mode 0600 file holding an app password
+#local_path = "/home/alice/Nextcloud"          # optional sync/mount folder; opens locally when present
+#exclude = ["Photos/Trash"]                    # optional remote-relative folders to skip
+#poll_interval_seconds = 60                    # etag check interval (0 = manual rescan only)

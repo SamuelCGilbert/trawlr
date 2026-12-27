@@ -253,12 +253,14 @@ fn main() {
     };
 
     let fs = Arc::new(FsRegistry::new(settings.clone(), watcher.clone()));
+    let remotes = trawlr::remote::RemoteManager::new(settings.clone());
     let scan = Arc::new(ScanCtx::new(settings.clone(), fs.clone(), watcher.clone()));
     let (tx, rx) = channel::<Msg>();
     let sh = Arc::new(Shared {
         settings: settings.clone(),
         index: RwLock::new(Index::new()),
         fs,
+        remotes,
         watcher: watcher.clone(),
         scan,
         state: AtomicU8::new(ST_STARTING),
@@ -303,6 +305,7 @@ fn main() {
     unsafe { libc::sigwait(&sigs, &mut sig) };
     info!("shutting down");
     sh.scan.cancel.store(true, Ordering::Relaxed);
+    sh.remotes.stop();
     if let Some(w) = &watcher {
         w.stop();
     }

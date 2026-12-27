@@ -18,6 +18,14 @@ struct Row {
     bool isDir = false;
     bool isLink = false;
     bool gone = false;
+    QString remote;
+    QString remotePath;
+    QString localPath;
+    QString webUrl;
+
+    bool isRemote() const { return !remote.isEmpty(); }
+    // For actions only. Checking a mount can block, so never call this when painting.
+    QString onDiskPath() const;
 
     // A folder at the top ("/", "C:\") already ends in the separator.
     QString path() const { return dir.endsWith(Platform::separator()) ? dir + name : dir + Platform::separator() + name; }

@@ -21,8 +21,9 @@ use rayon::prelude::*;
 
 use crate::config::Settings;
 use crate::db;
-use crate::index::{Index, Touched, F_DIR, F_NOSCAN, F_ROOT, F_SYMLINK, NONE};
+use crate::index::{Index, Touched, F_DIR, F_NOSCAN, F_REMOTE, F_ROOT, F_SYMLINK, NONE};
 use crate::mounts::{read_mounts, FsRegistry};
+use crate::remote::{self, RemoteManager, SyncBatch};
 use crate::scan::{self, DirTask, Listing, ScanCtx, Status, Verify, KIND_DIR, KIND_SYMLINK};
 use crate::server::{self, SessionShared};
 use crate::sys::{self, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
@@ -52,6 +53,8 @@ pub enum Msg {
     Rescan { deep: bool, rebuild: bool },
     /// The mount table changed.
     Mounts,
+    /// Updated listings from a configured remote source.
+    RemoteSync(SyncBatch),
     Shutdown,
 }
 
@@ -59,6 +62,7 @@ pub struct Shared {
     pub settings: Arc<Settings>,
     pub index: RwLock<Index>,
     pub fs: Arc<FsRegistry>,
+    pub remotes: Arc<RemoteManager>,
     pub watcher: Option<Arc<Watcher>>,
     pub scan: Arc<ScanCtx>,
     pub state: AtomicU8,
@@ -375,6 +379,7 @@ impl Indexer {
         sh.state.store(ST_READY, Ordering::Relaxed);
         server::notify_all(&sh);
         self.save(false);
+        sh.remotes.trigger_poll(true);
     }
 
     fn report_watch_limits(&self) {
@@ -414,7 +419,7 @@ impl Indexer {
                 (slot..end.min(idx.dir_slots()))
                     .filter_map(|s| {
                         let d = idx.dir(s);
-                        if d.entry == NONE || idx.flags(d.entry) & F_NOSCAN != 0 {
+                        if d.entry == NONE || idx.flags(d.entry) & (F_NOSCAN | F_REMOTE) != 0 {
                             return None;
                         }
                         let h = idx.dir_handle(s);
@@ -492,6 +497,7 @@ impl Indexer {
                     info!("mounted filesystems changed since the index was saved; rebuilding");
                 } else {
                     info!("loaded {} entries from {} in {:.1}s", idx.live_count(), sh.settings.db.display(), t0.elapsed().as_secs_f64());
+                    sh.remotes.restore_saved(meta.remotes, &idx);
                     replace_index(&sh, idx);
                     // If the daemon was down while the machine stayed up for
                     // a while, or did not shut down cleanly, files may have
@@ -502,6 +508,8 @@ impl Indexer {
                         info!("the previous run did not shut down cleanly; checking every folder");
                     }
                     self.reconcile(deep, meta.saved_at_ns - 2_000_000_000);
+                    let tx = sh.tx.clone();
+                    sh.remotes.start(move |batch| tx.send(Msg::RemoteSync(batch)).is_ok());
                     return;
                 }
             }
@@ -509,6 +517,8 @@ impl Indexer {
             Err(e) => warn!("{}: {e}; rebuilding", sh.settings.db.display()),
         }
         self.full_scan();
+        let tx = sh.tx.clone();
+        sh.remotes.start(move |batch| tx.send(Msg::RemoteSync(batch)).is_ok());
     }
 
     // ---- live changes ------------------------------------------------
@@ -817,7 +827,14 @@ impl Indexer {
         if sh.index.read().delta_len() > 0 {
             merge_perm(&sh);
         }
-        let meta = db::Meta { saved_at_ns: now_ns(), clean, boot_id: sys::boot_id(), fingerprint: sh.settings.fingerprint(), fs: sh.fs.saved() };
+        let meta = db::Meta {
+            saved_at_ns: now_ns(),
+            clean,
+            boot_id: sys::boot_id(),
+            fingerprint: sh.settings.fingerprint(),
+            fs: sh.fs.saved(),
+            remotes: sh.remotes.saved(),
+        };
         let idx = sh.index.read();
         match db::save(&sh.settings.db, &idx, &meta) {
             Ok(bytes) => info!("saved index ({} entries, {} MB on disk) in {:.1}s", idx.live_count(), bytes >> 20, t0.elapsed().as_secs_f64()),
@@ -871,9 +888,33 @@ impl Indexer {
                 self.reconcile(false, i64::MAX);
             }
             Msg::Rescan { rebuild: true, .. } => self.full_scan(),
-            Msg::Rescan { deep, .. } => self.reconcile(deep, i64::MAX),
+            Msg::Rescan { deep, .. } => {
+                self.reconcile(deep, i64::MAX);
+                self.sh.remotes.trigger_poll(false);
+            }
             Msg::Mounts => self.handle_mounts(),
-            Msg::Shutdown => self.shutdown = true,
+            Msg::RemoteSync(batch) => self.apply_remote(batch),
+            Msg::Shutdown => {
+                self.sh.remotes.stop();
+                self.shutdown = true;
+            }
+        }
+    }
+
+    fn apply_remote(&mut self, batch: SyncBatch) {
+        let sh = self.sh.clone();
+        let remote_idx = batch.remote_idx;
+        let mut touched = Touched::default();
+        let (files, folders) = {
+            let mut idx = sh.index.write();
+            remote::apply_sync(&mut idx, batch, &mut touched)
+        };
+        sh.remotes.update_counts(remote_idx, files, folders);
+        if !touched.is_empty() {
+            merge_perm(&sh);
+            self.unsaved = true;
+            self.last_change = Instant::now();
+            server::notify_changed(&sh, &touched);
         }
     }
 
@@ -905,6 +946,7 @@ impl Indexer {
                 self.housekeeping();
             }
         }
+        self.sh.remotes.stop();
         // Apply what is already queued so the saved index is as current as
         // possible, then write it out marked clean.
         let mut rest = Vec::new();

@@ -45,6 +45,89 @@ const DEFAULT_FS_TYPES: &[&str] = &["apfs", "hfs", "msdos", "exfat", "lifs", "nt
 #[cfg(windows)]
 const DEFAULT_FS_TYPES: &[&str] = &["NTFS"];
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteKind {
+    #[default]
+    Nextcloud,
+    Webdav,
+}
+
+impl RemoteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteKind::Nextcloud => "nextcloud",
+            RemoteKind::Webdav => "webdav",
+        }
+    }
+}
+
+/// A remote file store indexed over WebDAV (Nextcloud or generic WebDAV).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteConfig {
+    /// Display and root name, e.g. `"Nextcloud"` (indexed under `Nextcloud:/...`).
+    pub name: String,
+    /// `"nextcloud"` (default, uses bubbling `oc:etag` incremental checks) or `"webdav"`.
+    pub kind: RemoteKind,
+    /// Server base URL (for Nextcloud, e.g. `"https://cloud.example.com"`) or
+    /// full WebDAV root URL (for generic WebDAV).
+    pub url: String,
+    /// Username for HTTP Basic auth (and default Nextcloud DAV path).
+    pub username: String,
+    /// Password or Nextcloud app password (prefer `password_file` over inline).
+    pub password: Option<String>,
+    /// Path to a mode-0600 file containing the password / app password.
+    pub password_file: Option<String>,
+    /// Optional override for the WebDAV path on the server
+    /// (default for Nextcloud: `/remote.php/dav/files/<username>/`).
+    pub dav_path: Option<String>,
+    /// Optional local sync or FUSE mount root (e.g. `"/home/sam/Nextcloud"`).
+    /// When a matched file exists there, clients open it locally instead of downloading.
+    #[serde(alias = "mount_path")]
+    pub local_path: Option<String>,
+    /// Remote-relative paths to skip (e.g. `["Photos/Trash"]`).
+    pub exclude: Vec<String>,
+    /// How often to check for remote changes, in seconds. Default: 60. `0` disables polling.
+    pub poll_interval_seconds: Option<u64>,
+    /// Concurrent WebDAV requests during a folder walk. Default: 4 (clamped 1..=16).
+    pub concurrency: Option<usize>,
+}
+
+/// Validated, normalized remote configuration ready for `RemoteManager`.
+#[derive(Debug, Clone)]
+pub struct ResolvedRemote {
+    pub name: String,
+    pub root_name: String,
+    pub kind: RemoteKind,
+    pub base_url: String,
+    pub dav_url: String,
+    pub dav_path: String,
+    pub username: String,
+    pub password: Option<String>,
+    pub password_file: Option<PathBuf>,
+    pub local_path: Option<PathBuf>,
+    pub exclude: Vec<String>,
+    pub poll_interval_secs: u64,
+    pub concurrency: usize,
+}
+
+impl ResolvedRemote {
+    /// Read the configured password (from `password_file` if set, else inline).
+    pub fn read_password(&self) -> Result<Option<String>, String> {
+        if let Some(p) = &self.password_file {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read password_file {}: {e}", p.display()))?;
+            let trimmed = text.trim_end_matches(['\r', '\n']).to_string();
+            return Ok(Some(trimmed));
+        }
+        Ok(self.password.clone())
+    }
+
+    pub fn is_excluded_rel(&self, rel: &str) -> bool {
+        self.exclude.iter().any(|ex| rel == ex || rel.strip_prefix(ex.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -70,11 +153,15 @@ pub struct Config {
     pub save_interval_minutes: Option<u64>,
     /// Threads used to walk the disk. Default: twice the CPU count.
     pub scan_threads: Option<usize>,
+    /// Remote file stores (Nextcloud / WebDAV) indexed alongside local disks.
+    #[serde(rename = "remote")]
+    pub remotes: Vec<RemoteConfig>,
 }
 
 pub struct Settings {
     pub cfg: Config,
     pub roots: Vec<Vec<u8>>,
+    pub remotes: Vec<ResolvedRemote>,
     pub socket: PathBuf,
     pub db: PathBuf,
     /// Serving a machine-wide index to other users, as opposed to one user's own.
@@ -368,10 +455,12 @@ impl Settings {
         let exclude_names = cfg.exclude_names.iter().map(|n| if cfg!(windows) { crate::util::to_lower(n.as_bytes()) } else { n.as_bytes().to_vec() }).collect();
         let mut fs_types: HashSet<String> = DEFAULT_FS_TYPES.iter().map(|s| s.to_string()).collect();
         fs_types.extend(cfg.extra_fs_types.iter().cloned());
+        let remotes = resolve_remotes(&cfg.remotes)?;
 
         Ok(Settings {
             cfg,
             roots,
+            remotes,
             socket,
             db,
             system,
@@ -447,7 +536,26 @@ impl Settings {
         let roots: Vec<String> = self.roots.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
         let names: Vec<String> = self.exclude_names.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
         let snap = if self.cfg.index_snapshots { "" } else { " no-snapshots" };
-        format!("v1 roots={roots:?} exclude={ex:?} names={names:?} fs={fs:?}{snap}")
+        let remotes: Vec<String> = self
+            .remotes
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}:{}:{}:{}:{:?}:{:?}",
+                    r.name,
+                    r.kind.as_str(),
+                    r.dav_url,
+                    r.username,
+                    r.local_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    r.exclude
+                )
+            })
+            .collect();
+        if remotes.is_empty() {
+            format!("v1 roots={roots:?} exclude={ex:?} names={names:?} fs={fs:?}{snap}")
+        } else {
+            format!("v1 roots={roots:?} exclude={ex:?} names={names:?} fs={fs:?}{snap} remotes={remotes:?}")
+        }
     }
 
     pub fn save_interval_secs(&self) -> u64 {
@@ -458,6 +566,103 @@ impl Settings {
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         self.cfg.scan_threads.unwrap_or(cpus * 2).clamp(1, 64)
     }
+}
+
+/// Split `http(s)://host[:port][/path]` into `(origin, path_without_trailing_slash)`.
+fn split_url_origin(url: &str) -> Result<(String, String), String> {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return Err(format!("remote url {url:?} must start with https:// or http://"));
+    };
+    let (scheme, after) = rest;
+    let (authority, path) = match after.find('/') {
+        Some(i) => (&after[..i], &after[i..]),
+        None => (after, ""),
+    };
+    if authority.is_empty() {
+        return Err(format!("remote url {url:?} is missing a host"));
+    }
+    let clean_path = path.trim_end_matches('/').to_string();
+    Ok((format!("{scheme}{authority}"), clean_path))
+}
+
+fn resolve_remotes(configs: &[RemoteConfig]) -> Result<Vec<ResolvedRemote>, String> {
+    let mut out = Vec::with_capacity(configs.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for r in configs {
+        let name = r.name.trim();
+        if name.is_empty() {
+            return Err("[[remote]]: name cannot be empty".into());
+        }
+        if name.contains(['/', '\\', ':', '\0']) {
+            return Err(format!("[[remote]] {name:?}: name cannot contain '/', '\\\\', ':' or NUL"));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("[[remote]] {name:?}: duplicate remote name"));
+        }
+        let raw_url = r.url.trim();
+        let (origin, base_path) = split_url_origin(raw_url)?;
+        let base_url = format!("{origin}{base_path}");
+        let dav_path = match (&r.kind, &r.dav_path) {
+            (_, Some(custom)) => {
+                let mut p = custom.trim().to_string();
+                if !p.starts_with('/') {
+                    p.insert(0, '/');
+                }
+                if !p.ends_with('/') {
+                    p.push('/');
+                }
+                p
+            }
+            (RemoteKind::Nextcloud, None) => {
+                if r.username.is_empty() {
+                    return Err(format!("[[remote]] {name:?}: Nextcloud remote requires username (or explicit dav_path)"));
+                }
+                let encoded_user = crate::remote::percent_encode_component(&r.username);
+                format!("{base_path}/remote.php/dav/files/{encoded_user}/")
+            }
+            (RemoteKind::Webdav, None) => {
+                if base_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("{base_path}/")
+                }
+            }
+        };
+        let dav_url = format!("{origin}{dav_path}");
+        let password_file = r.password_file.as_deref().filter(|s| !s.trim().is_empty()).map(expand);
+        let local_path = r.local_path.as_deref().filter(|s| !s.trim().is_empty()).map(|s| {
+            let p = expand(s.trim());
+            let txt = p.to_string_lossy();
+            let trimmed = if txt.len() > 1 { txt.trim_end_matches(['/', '\\']) } else { &txt };
+            PathBuf::from(trimmed)
+        });
+        let exclude: Vec<String> = r
+            .exclude
+            .iter()
+            .map(|e| e.replace('\\', "/").trim_matches('/').to_string())
+            .filter(|e| !e.is_empty())
+            .collect();
+        out.push(ResolvedRemote {
+            name: name.to_string(),
+            root_name: format!("{name}:"),
+            kind: r.kind,
+            base_url,
+            dav_url,
+            dav_path,
+            username: r.username.clone(),
+            password: r.password.clone(),
+            password_file,
+            local_path,
+            exclude,
+            poll_interval_secs: r.poll_interval_seconds.unwrap_or(60),
+            concurrency: r.concurrency.unwrap_or(4).clamp(1, 16),
+        });
+    }
+    Ok(out)
 }
 
 /// Where backup tools keep their snapshots: Snapper's `.snapshots` and

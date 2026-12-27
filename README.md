@@ -315,6 +315,38 @@ images) and network mounts are skipped unless listed in `extra_fs_types` or name
 Timeshift and Snapper snapshot folders are left out, because they contain another copy of every
 file name on the system (set `index_snapshots = true` to include them).
 
+### Remote sources (Nextcloud & WebDAV)
+
+You can index a Nextcloud or WebDAV server alongside local disks without syncing every file locally:
+
+```toml
+[[remote]]
+name = "Nextcloud"
+kind = "nextcloud"                            # "nextcloud" (default) or "webdav"
+url = "https://cloud.example.com"
+username = "alice"
+password_file = "/etc/trawlrd/nextcloud.pass" # mode 0600 file holding an app password
+local_path = "/home/alice/Nextcloud"          # optional sync or rclone mount folder
+exclude = ["Photos/Trash"]                    # optional remote-relative folders to skip
+poll_interval_seconds = 60                    # etag check interval (0 = manual rescan only)
+```
+
+For Nextcloud, `trawlrd` uses Nextcloud's bubbling folder `oc:etag`: each poll sends one tiny
+`PROPFIND Depth: 0` on the root and only walks folders whose etag changed. Saved etags are stored
+in `index.db`, so restarts stay instant and searches keep working offline.
+
+When you open a remote result in Trawlr:
+- If `local_path` is set and the file exists there (e.g. via a partial sync, `rclone mount`, or
+  Windows virtual files), Trawlr opens the local file directly.
+- Otherwise, `trawlr-gui` downloads the file on demand through `trawlrd` into its local cache (with
+  a configurable cache cap under **Options → General**) and opens it in your default desktop app.
+- On the command line, `trawlr --fetch Nextcloud:/path/to/file -o file` downloads a remote file.
+
+On Linux, `trawlrd.service` blocks network access by default (`PrivateNetwork=yes`). To enable
+`[[remote]]` in system mode, install [`dist/trawlrd-remote.conf`](dist/trawlrd-remote.conf) to
+`/etc/systemd/system/trawlrd.service.d/remote.conf`, then run
+`sudo systemctl daemon-reload && sudo systemctl restart trawlrd`.
+
 ## Who can search
 
 The service runs as root, since only root may watch a whole filesystem, and it therefore knows the

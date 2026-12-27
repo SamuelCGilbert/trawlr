@@ -2,7 +2,7 @@
 //! search (or --gui, --new-window, --toggle), hands over to the window,
 //! which is a program of its own, `trawlr-gui`.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
@@ -50,6 +50,8 @@ Options:
       --status     show what the daemon is indexing and how
       --rescan     check the whole index against the disk
       --rebuild    throw the index away and scan from scratch
+      --fetch PATH download a remote file (e.g. Nextcloud:/Videos/clip.mp4)
+  -o, --output F   write --fetch output to file F (default: stdout)
   -h, --help       show this help
 ";
 
@@ -181,6 +183,8 @@ fn run() -> Result<i32, String> {
     let (mut case, mut path, mut regex, mut word) = (false, false, false, false);
     let (mut long, mut null, mut count, mut as_json) = (false, false, false, false);
     let mut action = "";
+    let mut fetch_spec: Option<String> = None;
+    let mut fetch_out: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     let mut literal = false;
     while let Some(a) = args.next() {
@@ -204,6 +208,11 @@ fn run() -> Result<i32, String> {
             "--status" => action = "status",
             "--rescan" => action = "rescan",
             "--rebuild" => action = "rebuild",
+            "--fetch" => {
+                action = "fetch";
+                fetch_spec = Some(args.next().ok_or("--fetch needs a remote path such as Nextcloud:/file")?);
+            }
+            "-o" | "--output" => fetch_out = Some(PathBuf::from(args.next().ok_or("--output needs a path")?)),
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(0);
@@ -230,6 +239,21 @@ fn run() -> Result<i32, String> {
             for f in s["filesystems"].as_array().into_iter().flatten() {
                 println!("  {} ({}): watched {}", f["mount"].as_str().unwrap_or("?"), f["type"].as_str().unwrap_or("?"), f["watch"].as_str().unwrap_or("?"));
             }
+            for r in s["remotes"].as_array().into_iter().flatten() {
+                let name = r["name"].as_str().unwrap_or("?");
+                let kind = r["kind"].as_str().unwrap_or("?");
+                let state = r["state"].as_str().unwrap_or("?");
+                let rf = r["files"].as_u64().unwrap_or(0);
+                let rd = r["folders"].as_u64().unwrap_or(0);
+                let mut line = format!("  {name}: ({kind}, {state}): {rf} files, {rd} folders");
+                if let Some(lp) = r["local_path"].as_str() {
+                    line.push_str(&format!(", local {lp}"));
+                }
+                if let Some(err) = r["error"].as_str() {
+                    line.push_str(&format!(" — error: {err}"));
+                }
+                println!("{line}");
+            }
             println!("  {} change events handled since start", n("events"));
             if n("unreadable_folders") > 0 {
                 println!("  {} folders could not be read, such as:", n("unreadable_folders"));
@@ -248,6 +272,47 @@ fn run() -> Result<i32, String> {
         "rescan" | "rebuild" => {
             c.call(json!({"op": "rescan", "deep": true, "rebuild": action == "rebuild"}))?;
             println!("{}", if action == "rebuild" { "rebuilding the index from scratch" } else { "checking the index against the disk" });
+            return Ok(0);
+        }
+        "fetch" => {
+            let spec = fetch_spec.as_deref().unwrap_or("");
+            let Some((remote, rest)) = spec.split_once(':') else {
+                return Err(format!("invalid remote path {spec:?}: expected NAME:/path/to/file"));
+            };
+            let rel = rest.replace('\\', "/").trim_start_matches('/').to_string();
+            let req = json!({"op": "download", "remote": remote, "path": rel});
+            let mut line = serde_json::to_vec(&req).unwrap();
+            line.push(b'\n');
+            c.writer.write_all(&line).map_err(|e| e.to_string())?;
+            let mut hdr_line = String::new();
+            if c.reader.read_line(&mut hdr_line).map_err(|e| e.to_string())? == 0 {
+                return Err("trawlrd closed the connection".into());
+            }
+            let hdr: Value = serde_json::from_str(&hdr_line).map_err(|e| e.to_string())?;
+            if hdr["ok"].as_bool() != Some(true) {
+                return Err(hdr["error"].as_str().unwrap_or("download failed").to_string());
+            }
+            let expected = hdr["size"].as_u64();
+            let mut written = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            let mut dst: Box<dyn Write> = match &fetch_out {
+                Some(p) => Box::new(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                None => Box::new(std::io::stdout().lock()),
+            };
+            loop {
+                let n = c.reader.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written += n as u64;
+            }
+            dst.flush().map_err(|e| e.to_string())?;
+            if let Some(exp) = expected {
+                if written != exp {
+                    return Err(format!("incomplete download: got {written} of {exp} bytes"));
+                }
+            }
             return Ok(0);
         }
         _ => {}

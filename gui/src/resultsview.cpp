@@ -415,7 +415,7 @@ int ResultsView::contentWidth(int col) const
             }
             break;
         case ColPath:
-            w = fm.horizontalAdvance(displayDir(row->dir));
+            w = row->isRemote() ? 22 + fm.horizontalAdvance(row->dir) : fm.horizontalAdvance(displayDir(row->dir));
             break;
         case ColSize:
             if (!row->isDir)
@@ -562,7 +562,11 @@ void ResultsView::paintRow(QPainter &p, qint64 r, const QRect &rect)
         }
         case ColPath:
             p.setPen(dim);
-            drawCellText(p, cell, displayDir(row->dir), Qt::AlignLeft, Qt::ElideMiddle, false);
+            if (row->isRemote()) {
+                Icons::paint(p, Icons::Cloud, QRectF(cell.left(), cell.center().y() - 8, 16, 16), row->gone ? dim : c.accentText);
+                cell.adjust(22, 0, 0, 0);
+            }
+            drawCellText(p, cell, row->isRemote() ? row->dir : displayDir(row->dir), Qt::AlignLeft, Qt::ElideMiddle, false);
             break;
         case ColSize:
             if (!row->isDir) {
@@ -895,7 +899,7 @@ bool ResultsView::editName(const QString &text)
         return false;
     const qint64 r = m_sel.contains(m_current) ? m_current : m_sel.ranges().first().first;
     const Row *row = m_store->cached(r);
-    if (!row || row->gone)
+    if (!row || row->gone || (row->isRemote() && row->onDiskPath().isEmpty()))
         return false;
     finishEdit(false);
     if (m_sel.count() > 1)

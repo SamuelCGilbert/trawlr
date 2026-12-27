@@ -1,8 +1,16 @@
 #include "client.h"
 #include "peercheck.h"
 
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+
+QString Row::onDiskPath() const
+{
+    if (!isRemote())
+        return path();
+    return !localPath.isEmpty() && QFileInfo::exists(localPath) ? localPath : QString();
+}
 
 Client::Client(QObject *parent) : QObject(parent)
 {
@@ -102,6 +110,12 @@ static QList<Row> parseRows(const QJsonArray &a)
         r.isDir = o.value("d").toBool();
         r.isLink = o.value("l").toBool();
         r.gone = o.value("gone").toBool();
+        r.remote = o.value("remote").toString();
+        if (r.isRemote()) {
+            r.remotePath = o.value("rpath").toString();
+            r.localPath = o.value("local").toString();
+            r.webUrl = o.value("web").toString();
+        }
         rows.append(r);
     }
     return rows;

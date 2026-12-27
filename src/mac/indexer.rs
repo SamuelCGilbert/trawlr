@@ -24,6 +24,7 @@ use super::SavedFs;
 use crate::config::Settings;
 use crate::db;
 use crate::index::{Index, Touched, F_NOSCAN, F_ROOT, F_SYMLINK, NONE};
+use crate::remote::{self, RemoteManager, SyncBatch};
 use crate::server::{self, SessionShared};
 use crate::util::{clamp_mtime, lower_into, now_ns};
 use crate::{debug, info, warn};
@@ -36,12 +37,14 @@ pub enum Msg {
     /// Events from the stream started as generation `gen`.
     Events { gen: u64, events: Vec<Event> },
     Rescan { deep: bool, rebuild: bool },
+    RemoteSync(SyncBatch),
     Shutdown,
 }
 
 pub struct Shared {
     pub settings: Arc<Settings>,
     pub index: RwLock<Index>,
+    pub remotes: Arc<RemoteManager>,
     pub state: AtomicU8,
     pub sessions: Mutex<Vec<Arc<SessionShared>>>,
     pub tx: SyncSender<Msg>,
@@ -58,9 +61,11 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(settings: Arc<Settings>, tx: SyncSender<Msg>) -> Shared {
+        let remotes = RemoteManager::new(settings.clone());
         Shared {
             settings,
             index: RwLock::new(Index::new()),
+            remotes,
             state: AtomicU8::new(ST_STARTING),
             sessions: Mutex::new(Vec::new()),
             tx,
@@ -899,7 +904,7 @@ impl Indexer {
             merge_perm(&sh);
         }
         let fs = vec![SavedFs { volumes: volumes::identity(&sh.settings.roots), event_id: self.applied }];
-        let meta = db::Meta { saved_at_ns: now_ns(), clean, boot_id: String::new(), fingerprint: sh.settings.fingerprint(), fs };
+        let meta = db::Meta { saved_at_ns: now_ns(), clean, boot_id: String::new(), fingerprint: sh.settings.fingerprint(), fs, remotes: sh.remotes.saved() };
         let idx = sh.index.read();
         match db::save(&sh.settings.db, &idx, &meta) {
             Ok(bytes) => info!("saved index ({} entries, {} MB on disk) in {:.1}s", idx.live_count(), bytes >> 20, t0.elapsed().as_secs_f64()),
@@ -931,12 +936,13 @@ impl Indexer {
             info!("the disks changed since the index was saved; rebuilding it");
             return false;
         }
-        if idx.roots().len() != sh.settings.roots.len() {
+        if idx.roots().iter().filter(|&&r| !idx.is_remote(r)).count() != sh.settings.roots.len() {
             warn!("the saved index is incomplete; rebuilding it");
             return false;
         }
         info!("loaded saved index ({} entries); catching up with FSEvents", idx.live_count());
         self.applied = saved.event_id;
+        sh.remotes.restore_saved(meta.remotes, &idx);
         replace_index(&sh, idx);
         true
     }
@@ -951,6 +957,8 @@ impl Indexer {
         } else {
             self.full_scan();
         }
+        let tx = self.sh.tx.clone();
+        self.sh.remotes.start(move |batch| tx.send(Msg::RemoteSync(batch)).is_ok());
     }
 
     fn housekeeping(&mut self) {
@@ -986,8 +994,32 @@ impl Indexer {
                     self.process(events);
                 }
             }
-            Msg::Rescan { .. } => self.full_scan(),
-            Msg::Shutdown => self.shutdown = true,
+            Msg::Rescan { .. } => {
+                self.full_scan();
+                self.sh.remotes.trigger_poll(true);
+            }
+            Msg::RemoteSync(batch) => self.apply_remote(batch),
+            Msg::Shutdown => {
+                self.sh.remotes.stop();
+                self.shutdown = true;
+            }
+        }
+    }
+
+    fn apply_remote(&mut self, batch: SyncBatch) {
+        let sh = self.sh.clone();
+        let remote_idx = batch.remote_idx;
+        let mut touched = Touched::default();
+        let (files, folders) = {
+            let mut idx = sh.index.write();
+            remote::apply_sync(&mut idx, batch, &mut touched)
+        };
+        sh.remotes.update_counts(remote_idx, files, folders);
+        if !touched.is_empty() {
+            merge_perm(&sh);
+            self.unsaved = true;
+            self.last_change = Instant::now();
+            server::notify_changed(&sh, &touched);
         }
     }
 
@@ -1021,6 +1053,7 @@ impl Indexer {
                 self.housekeeping();
             }
         }
+        self.sh.remotes.stop();
         // Deliver and apply what FSEvents still holds, then save.
         if let Some(s) = self.stream.take() {
             s.flush();
