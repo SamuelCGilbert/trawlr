@@ -541,12 +541,11 @@ impl Settings {
             .iter()
             .map(|r| {
                 format!(
-                    "{}:{}:{}:{}:{:?}:{:?}",
+                    "{}:{}:{}:{}:{:?}",
                     r.name,
                     r.kind.as_str(),
                     r.dav_url,
                     r.username,
-                    r.local_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     r.exclude
                 )
             })
