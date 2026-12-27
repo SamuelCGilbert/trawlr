@@ -1591,6 +1591,8 @@ mod tests {
         let pw_file = tmp.join("nc.pass");
         std::fs::write(&pw_file, "secret-app-pw\n").unwrap();
         let cfg_file = tmp.join("config.toml");
+        let root_val = if cfg!(windows) { "C:".to_string() } else { tmp.to_string_lossy().into_owned() };
+        let local_base = if cfg!(windows) { r"C:\fake-nc" } else { "/tmp/fake-nc" };
         std::fs::write(
             &cfg_file,
             format!(
@@ -1602,13 +1604,14 @@ kind = "nextcloud"
 url = "http://{addr}"
 username = "Alice Smith"
 password_file = {pw:?}
-local_path = "/tmp/fake-nc"
+local_path = {local_base:?}
 exclude = ["Excluded"]
 poll_interval_seconds = 0
 "#,
-                root = tmp.to_string_lossy(),
+                root = root_val,
                 addr = srv.addr,
-                pw = pw_file.to_string_lossy()
+                pw = pw_file.to_string_lossy(),
+                local_base = local_base,
             ),
         )
         .unwrap();
@@ -1669,7 +1672,8 @@ poll_interval_seconds = 0
             web_url(&settings.remotes[0], "Videos/clip.mp4", false),
             format!("http://{}/apps/files/files?dir=/Videos&scrollto=clip.mp4", srv.addr)
         );
-        assert_eq!(local_path_for(&settings.remotes[0], "Videos/clip.mp4").as_deref(), Some("/tmp/fake-nc/Videos/clip.mp4"));
+        let expected_local = PathBuf::from(local_base).join("Videos").join("clip.mp4");
+        assert_eq!(local_path_for(&settings.remotes[0], "Videos/clip.mp4").as_deref(), Some(expected_local.to_string_lossy().as_ref()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
