@@ -39,11 +39,17 @@ static void strokeGlyph(QPainter &p, Glyph g)
         path.lineTo(19, 12);
         break;
     case Cloud:
+    case CloudPinned:
         path.moveTo(7, 18.5);
         path.cubicTo(0.7, 18.5, 0.5, 10, 6, 9);
         path.cubicTo(7.7, 2.5, 17.1, 3.3, 17.9, 10);
         path.cubicTo(23.6, 10.5, 23.2, 18.5, 17.5, 18.5);
         path.closeSubpath();
+        if (g == CloudPinned) {
+            path.moveTo(8.5, 12.3);
+            path.lineTo(11, 14.8);
+            path.lineTo(15.5, 10);
+        }
         break;
     case Folder:
         path.moveTo(3.5, 7);

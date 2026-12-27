@@ -15,6 +15,7 @@ enum Glyph {
     Close,
     Menu,
     Cloud,
+    CloudPinned,
     Folder,
     File,
     Check,

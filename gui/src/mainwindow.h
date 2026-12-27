@@ -82,6 +82,7 @@ private:
 
     // With `thenHide`, the window goes out of the way once the item is open.
     void openSelected(bool thenHide = false);
+    void queueDownload(const Row &row, bool pin);
     void startDownload();
     void advanceDownload(bool opened);
     void openContainingFolder(bool thenHide = false);
@@ -116,11 +117,12 @@ private:
     QLabel *m_timeLabel;
     StatusPill *m_pill;
     QWidget *m_notice = nullptr;
-    struct PendingOpen {
+    struct PendingDownload {
         Row row;
-        bool thenHide;
+        bool pin;
+        bool thenHide = false;
     };
-    QList<PendingOpen> m_downloads;
+    QList<PendingDownload> m_downloads;
     QVBoxLayout *m_downloadArea;
     QWidget *m_downloadBanner = nullptr;
     bool m_noticeDismissed = false;

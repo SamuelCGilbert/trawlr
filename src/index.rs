@@ -482,6 +482,32 @@ impl Index {
         id
     }
 
+    /// Copy an entire remote root subtree from `src` into `self`, preserving
+    /// names, sizes, mtimes and `F_REMOTE` flags. Used when local config changes
+    /// force a local disk rescan while unchanged remote trees stay valid.
+    pub fn copy_remote_root_from(&mut self, src: &Index, src_root: u32, fs: u16) -> u32 {
+        let new_root = self.add_remote_root(src.orig_name(src_root), fs);
+        let mut stack = vec![(src_root, new_root)];
+        while let Some((old_dir, new_dir)) = stack.pop() {
+            for &c in src.children(old_dir) {
+                if src.is_dead(c) {
+                    continue;
+                }
+                let orig = src.orig_name(c);
+                let lower = src.lower_name(c);
+                let mtime = src.mtime(c);
+                if src.is_dir(c) {
+                    let nd = self.add_dir(new_dir, orig, lower, F_REMOTE, mtime, fs, b"", false);
+                    stack.push((c, nd));
+                } else {
+                    self.add_file(new_dir, orig, lower, F_REMOTE, src.file_size(c), mtime, false);
+                }
+            }
+            self.finish_children(new_dir);
+        }
+        new_root
+    }
+
     /// Restore name order in a directory after bulk `add_*(.., sorted = false)`.
     pub fn finish_children(&mut self, dir: u32) {
         let slot = self.dir_slot(dir);

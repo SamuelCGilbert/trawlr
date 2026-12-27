@@ -908,7 +908,9 @@ void MainWindow::openSelected(bool thenHide)
         const auto before = m_downloads.size();
         bool opened = false;
         for (const Row &r : rows) {
-            QString path = r.onDiskPath();
+            QString path = RemoteCache::offlinePathFor(r);
+            if (path.isEmpty())
+                path = r.onDiskPath();
             if (path.isEmpty() && r.isDir) {
                 if (openWeb(r))
                     opened = true;
@@ -922,11 +924,7 @@ void MainWindow::openSelected(bool thenHide)
                 opened |= QDesktopServices::openUrl(QUrl::fromLocalFile(path));
                 continue;
             }
-            const auto sameFile = [&r](const PendingOpen &pending) {
-                return pending.row.remote == r.remote && pending.row.remotePath == r.remotePath;
-            };
-            if (std::none_of(m_downloads.cbegin(), m_downloads.cend(), sameFile))
-                m_downloads.append({r, false});
+            queueDownload(r, false);
         }
         if (m_downloads.size() > before) {
             m_downloads.last().thenHide = thenHide;
@@ -938,9 +936,19 @@ void MainWindow::openSelected(bool thenHide)
     });
 }
 
+void MainWindow::queueDownload(const Row &row, bool pin)
+{
+    const auto sameFile = [&row, pin](const PendingDownload &pending) {
+        return pending.pin == pin && pending.row.remote == row.remote && pending.row.remotePath == row.remotePath;
+    };
+    if (std::none_of(m_downloads.cbegin(), m_downloads.cend(), sameFile))
+        m_downloads.append({row, pin});
+}
+
 void MainWindow::startDownload()
 {
     const Row row = m_downloads.first().row;
+    const bool pin = m_downloads.first().pin;
     auto *box = new QFrame(centralWidget());
     m_downloadBanner = box;
     box->setObjectName("downloadBanner");
@@ -956,7 +964,7 @@ void MainWindow::startDownload()
     auto *name = new QLabel(box);
     name->setTextFormat(Qt::PlainText);
     name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    name->setText(tr("Downloading %1").arg(row.name));
+    name->setText((pin ? tr("Saving offline: %1") : tr("Downloading %1")).arg(row.name));
     name->setToolTip(row.path().toHtmlEscaped());
     line->addWidget(name, 1);
     auto *bytes = new QLabel(box);
@@ -965,7 +973,7 @@ void MainWindow::startDownload()
     details->addLayout(line);
     auto *bar = new QProgressBar(box);
     bar->setObjectName("downloadProgress");
-    bar->setAccessibleName(tr("Downloading %1").arg(row.name));
+    bar->setAccessibleName(name->text());
     bar->setTextVisible(false);
     bar->setFixedHeight(6);
     bar->setRange(0, 0);
@@ -1012,11 +1020,13 @@ void MainWindow::startDownload()
         cancel->setText(tr("Dismiss"));
         retry->show();
     });
-    connect(download, &RemoteDownloader::finished, this, [this](const QString &path) {
+    connect(download, &RemoteDownloader::finished, this, [this, pin](const QString &path) {
+        if (pin)
+            return advanceDownload(false);
         RemoteCache::trim(OptionsDialog::remoteCacheLimit(), path);
         advanceDownload(QDesktopServices::openUrl(QUrl::fromLocalFile(path)));
     });
-    download->start(row);
+    download->start(row, pin ? RemoteDownloader::Offline : RemoteDownloader::Temporary);
 }
 
 void MainWindow::advanceDownload(bool opened)
@@ -1088,11 +1098,24 @@ void MainWindow::runInTerminal()
     });
 }
 
-static QStringList localPaths(const QList<Row> &rows)
+// Read-only actions can use offline copies. Rename and Trash must always
+// act on the original path, never the contents of the offline store.
+static QString readablePath(const Row &row, bool *usingOffline = nullptr)
+{
+    const QString path = row.onDiskPath();
+    if (!path.isEmpty())
+        return path;
+    const QString offline = RemoteCache::offlinePathFor(row);
+    if (usingOffline && !offline.isEmpty())
+        *usingOffline = true;
+    return offline;
+}
+
+static QStringList localPaths(const QList<Row> &rows, bool allowOffline)
 {
     QStringList paths;
     for (const Row &r : rows) {
-        const QString path = r.onDiskPath();
+        const QString path = allowOffline ? readablePath(r) : r.onDiskPath();
         if (!path.isEmpty())
             paths << path;
     }
@@ -1106,8 +1129,8 @@ void MainWindow::openContainingFolder(bool thenHide)
         QString fallback;
         bool opened = false;
         for (const Row &r : rows) {
-            QString path = r.onDiskPath();
-            const QString parent = r.isRemote() ? QDir::toNativeSeparators(QFileInfo(r.localPath).path()) : r.dir;
+            QString path = readablePath(r);
+            const QString parent = r.isRemote() ? QDir::toNativeSeparators(QFileInfo(path.isEmpty() ? r.localPath : path).path()) : r.dir;
             if (path.isEmpty() && !r.localPath.isEmpty() && QFileInfo(parent).isDir())
                 path = parent;
             if (!path.isEmpty()) {
@@ -1128,18 +1151,18 @@ void MainWindow::openContainingFolder(bool thenHide)
 void MainWindow::showProperties()
 {
     withSelection(20, [this](const QList<Row> &rows) {
-        const QStringList paths = localPaths(rows);
+        const QStringList paths = localPaths(rows, true);
         if (!paths.isEmpty())
             Platform::showProperties(this, paths);
     });
 }
 
-static QMimeData *mimeFor(const QList<Row> &rows)
+static QMimeData *mimeFor(const QList<Row> &rows, bool *usingOffline = nullptr)
 {
     QList<QUrl> urls;
     QStringList paths;
     for (const Row &r : rows) {
-        QString path = r.onDiskPath();
+        QString path = readablePath(r, usingOffline);
         if (path.isEmpty() && !r.isDir)
             path = RemoteCache::lookup(r);
         if (!path.isEmpty())
@@ -1168,7 +1191,7 @@ void MainWindow::copyPaths(bool namesOnly)
     withSelection(100000, [namesOnly](const QList<Row> &rows) {
         QStringList out;
         for (const Row &r : rows) {
-            const QString value = namesOnly ? r.name : r.onDiskPath();
+            const QString value = namesOnly ? r.name : readablePath(r);
             out << (value.isEmpty() ? r.path() : value);
         }
         QApplication::clipboard()->setText(out.join(QLatin1Char('\n')));
@@ -1183,7 +1206,7 @@ void MainWindow::trashSelected()
     if (m_search->hasFocus() && !k.isEmpty() && k[0].keyboardModifiers() == Qt::NoModifier)
         return;
     withSelection(10000, [this](const QList<Row> &rows) {
-        const QStringList paths = localPaths(rows);
+        const QStringList paths = localPaths(rows, false);
         if (paths.isEmpty())
             return;
         const QString what = paths.size() == 1 ? tr("Move “%1” to the trash?").arg(QFileInfo(paths.first()).fileName()) : tr("Move %1 items to the trash?").arg(paths.size());
@@ -1235,8 +1258,12 @@ void MainWindow::startDrag()
     if (rows.isEmpty())
         return;
     auto *drag = new QDrag(m_view);
-    drag->setMimeData(mimeFor(rows));
-    drag->exec(Qt::CopyAction | Qt::MoveAction | Qt::LinkAction, Qt::CopyAction);
+    bool usingOffline = false;
+    drag->setMimeData(mimeFor(rows, &usingOffline));
+    Qt::DropActions actions = Qt::CopyAction | Qt::LinkAction;
+    if (!usingOffline)
+        actions |= Qt::MoveAction;
+    drag->exec(actions, Qt::CopyAction);
 }
 
 void MainWindow::showContextMenu(const QPoint &globalPos)
@@ -1247,13 +1274,28 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
         {"file.rename", "file.trash", "file.properties"},
     };
     QMenu menu(this);
-    const Row item = m_view->loadedSelection(1).value(0);
+    const auto selection = m_view->loadedSelection(10000);
+    const Row item = selection.value(0);
     const bool remoteOnly = item.isRemote() && m_view->selection().count() == 1 && item.onDiskPath().isEmpty();
+    bool canPin = false, canFree = false;
+    for (const Row &row : selection) {
+        if (!row.isRemote())
+            continue;
+        if (row.isDir) {
+            canFree = canFree || RemoteCache::hasPinnedUnder(row);
+        } else {
+            const bool pinned = RemoteCache::isPinned(row);
+            canPin |= !pinned;
+            canFree = canFree || pinned || QFileInfo(RemoteCache::pathFor(row)).isFile();
+        }
+        if (canPin && canFree)
+            break;
+    }
     for (const QStringList &group : groups) {
         if (!menu.isEmpty())
             menu.addSeparator();
         for (const QString &id : group) {
-            if (remoteOnly && (id == "file.rename" || id == "file.trash" || id == "file.properties"
+            if (remoteOnly && (id == "file.rename" || id == "file.trash" || (id == "file.properties" && !RemoteCache::isPinned(item))
                                || id == "file.openTerminal" || id == "file.runTerminal"))
                 continue;
             for (const Command &c : std::as_const(m_commands))
@@ -1266,6 +1308,32 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
                     menu.addAction(tr("Copy Web Link"), this, [item] { QApplication::clipboard()->setText(item.webUrl); });
             }
         }
+    }
+    if (canPin || canFree)
+        menu.addSeparator();
+    if (canPin) {
+        menu.addAction(Icons::icon(Icons::CloudPinned), tr("Always Keep on This Device"), this, [this] {
+            withSelection(10000, [this](const QList<Row> &rows) {
+                const bool idle = m_downloads.isEmpty();
+                for (const Row &row : rows)
+                    if (row.isRemote() && !row.isDir && !RemoteCache::isPinned(row))
+                        queueDownload(row, true);
+                if (idle && !m_downloads.isEmpty())
+                    startDownload();
+            });
+        });
+    }
+    if (canFree) {
+        menu.addAction(Icons::icon(Icons::Cloud), tr("Free Up Space"), this, [this] {
+            withSelection(10000, [this](const QList<Row> &rows) {
+                bool ok = true;
+                for (const Row &row : rows)
+                    if (row.isRemote())
+                        ok &= RemoteCache::freeSpace(row);
+                if (!ok)
+                    statusBar()->showMessage(tr("Some local copies could not be removed."), 5000);
+            });
+        });
     }
     addExcludeMenu(&menu);
     menu.exec(globalPos);

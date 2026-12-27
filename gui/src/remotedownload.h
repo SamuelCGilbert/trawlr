@@ -15,6 +15,20 @@ QString lookup(const Row &row);
 Usage usage();
 void clear();
 void trim(qint64 maxBytes, const QString &keep = {});
+
+class PinEvents : public QObject {
+    Q_OBJECT
+signals:
+    void changed();
+};
+PinEvents *pinEvents();
+void refreshPinnedIndex();
+bool isPinned(const Row &row);
+bool hasPinnedUnder(const Row &folder);
+QString offlinePathFor(const Row &row);
+bool freeSpace(const Row &row);
+Usage offlineStats();
+bool clearAllOffline();
 } // namespace RemoteCache
 
 // One transfer on its own socket. Destroying it also cancels the transfer.
@@ -23,7 +37,8 @@ class RemoteDownloader : public QObject {
 public:
     explicit RemoteDownloader(QObject *parent = nullptr);
     ~RemoteDownloader() override;
-    void start(const Row &row);
+    enum Destination { Temporary, Offline };
+    void start(const Row &row, Destination destination = Temporary);
     void cancel();
 
 signals:
@@ -39,6 +54,7 @@ private:
     QLocalSocket m_socket;
     QFile m_part;
     QString m_path;
+    Row m_pin;
     bool m_header = false;
     qint64 m_size = -1;
     qint64 m_received = 0;

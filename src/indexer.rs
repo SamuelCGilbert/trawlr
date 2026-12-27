@@ -329,7 +329,7 @@ impl Indexer {
         }
     }
 
-    fn full_scan(&mut self) {
+    fn full_scan(&mut self, carry: Option<(&Index, &[crate::remote::SavedRemote])>) {
         let sh = self.sh.clone();
         let t0 = Instant::now();
         sh.state.store(ST_SCANNING, Ordering::Relaxed);
@@ -364,6 +364,12 @@ impl Indexer {
         let mut gone = Gone::new();
         self.run_scan(tasks, &mut pending, &mut touched, &mut gone, true);
         self.note_gone(gone);
+        let carried = if let Some((prev_idx, prev_remotes)) = carry {
+            let mut idx = sh.index.write();
+            sh.remotes.carry_over(prev_idx, prev_remotes, &mut idx)
+        } else {
+            false
+        };
         merge_perm(&sh);
         {
             let idx = sh.index.read();
@@ -379,7 +385,7 @@ impl Indexer {
         sh.state.store(ST_READY, Ordering::Relaxed);
         server::notify_all(&sh);
         self.save(false);
-        sh.remotes.trigger_poll(true);
+        sh.remotes.trigger_poll(!carried);
     }
 
     fn report_watch_limits(&self) {
@@ -489,12 +495,19 @@ impl Indexer {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&marker, b"");
+        let mut carry: Option<(Index, Vec<crate::remote::SavedRemote>)> = None;
         match db::load(&sh.settings.db) {
             Ok((idx, meta)) => {
                 if meta.fingerprint != sh.settings.fingerprint() {
-                    info!("configuration changed since the index was saved; rebuilding");
+                    info!("configuration changed since the index was saved; rebuilding local index");
+                    if !meta.remotes.is_empty() {
+                        carry = Some((idx, meta.remotes));
+                    }
                 } else if !sh.fs.restore(&meta.fs) {
-                    info!("mounted filesystems changed since the index was saved; rebuilding");
+                    info!("mounted filesystems changed since the index was saved; rebuilding local index");
+                    if !meta.remotes.is_empty() {
+                        carry = Some((idx, meta.remotes));
+                    }
                 } else {
                     info!("loaded {} entries from {} in {:.1}s", idx.live_count(), sh.settings.db.display(), t0.elapsed().as_secs_f64());
                     sh.remotes.restore_saved(meta.remotes, &idx);
@@ -516,7 +529,9 @@ impl Indexer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => info!("no saved index; scanning"),
             Err(e) => warn!("{}: {e}; rebuilding", sh.settings.db.display()),
         }
-        self.full_scan();
+        let carry_ref = carry.as_ref().map(|(i, r)| (i, r.as_slice()));
+        self.full_scan(carry_ref);
+        drop(carry);
         let tx = sh.tx.clone();
         sh.remotes.start(move |batch| tx.send(Msg::RemoteSync(batch)).is_ok());
     }
@@ -887,7 +902,7 @@ impl Indexer {
                 warn!("change queue overflowed; checking the index against the disk");
                 self.reconcile(false, i64::MAX);
             }
-            Msg::Rescan { rebuild: true, .. } => self.full_scan(),
+            Msg::Rescan { rebuild: true, .. } => self.full_scan(None),
             Msg::Rescan { deep, .. } => {
                 self.reconcile(deep, i64::MAX);
                 self.sh.remotes.trigger_poll(false);

@@ -55,6 +55,7 @@ public:
     QByteArray payload = QByteArray("ab\0cd\nef", 8);
     QJsonObject row{{"remote", "Nextcloud"}, {"rpath", "Videos/clip.mp4"}, {"p", QDir::toNativeSeparators("Nextcloud:/Videos")},
                     {"n", "clip.mp4"}, {"s", payload.size()}, {"m", 1735234020}, {"web", "https://example.org/files?dir=/Videos&scrollto=clip.mp4"}};
+    QJsonArray extraRows;
     QList<QJsonObject> downloads;
     std::function<void(QLocalSocket *)> reply = [this](QLocalSocket *socket) {
         // A single write deliberately coalesces the header with binary content.
@@ -77,7 +78,9 @@ public:
                         return;
                     }
                     if (op["op"] == "query") {
-                        const QJsonObject result{{"qid", op["qid"]}, {"total", 1}, {"state", "ready"}, {"rows", QJsonArray{row}}};
+                        QJsonArray rows = extraRows;
+                        rows.prepend(row);
+                        const QJsonObject result{{"qid", op["qid"]}, {"total", rows.size()}, {"state", "ready"}, {"rows", rows}};
                         socket->write(QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n');
                     }
                 }
@@ -133,6 +136,28 @@ class GuiTest : public QObject {
         return nullptr;
     }
 
+    static QStringList contextActions(ResultsView *view, const QString &trigger = {})
+    {
+        QStringList actions;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu)
+                return;
+            timer.stop();
+            for (QAction *a : menu->actions()) {
+                const QString text = a->text().remove('&');
+                actions << text;
+                if (text == trigger && a->isEnabled() && !trigger.isEmpty())
+                    a->trigger();
+            }
+            menu->close();
+        });
+        timer.start(10);
+        emit view->contextMenuRequested(view->mapToGlobal(QPoint(20, 20)));
+        return actions;
+    }
+
     static int windowCount()
     {
         int n = 0;
@@ -165,6 +190,7 @@ private slots:
     {
         QVERIFY(m_dir.isValid());
         qputenv("TRAWLR_CACHE_DIR", m_dir.filePath("cache").toLocal8Bit());
+        qputenv("TRAWLR_OFFLINE_DIR", m_dir.filePath("offline").toLocal8Bit());
         QSettings().clear();
     }
 
@@ -173,6 +199,7 @@ private slots:
         // The remote tests exercise the window without a trawlrd binary.
         if (QByteArray(QTest::currentTestFunction()).startsWith("remote")) {
             RemoteCache::clear();
+            QVERIFY(RemoteCache::clearAllOffline());
             return;
         }
         if (m_win)
@@ -1072,6 +1099,8 @@ private slots:
         row.mtime = 0;
         row.size++;
         QVERIFY(RemoteCache::lookup(row).isEmpty());
+        QVERIFY(contextActions(view, "Free Up Space").contains("Free Up Space"));
+        QVERIFY(!QFile::exists(path));
     }
 
     void remoteDownloadFailureAndRetry()
@@ -1159,6 +1188,207 @@ private slots:
         QTest::keyClick(view, Qt::Key_Return);
         QTRY_COMPARE(server.catcher.urls.size(), 1);
         QCOMPARE(RemoteCache::lookup(*store->cached(0)), path);
+    }
+
+    void remotePinAndOpenOffline()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        write("mount/clip.mp4", 8);
+        const QString local = tree() + "/mount/clip.mp4";
+        server.row.insert("local", local);
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        const Row row = *store->cached(0);
+        view->selectOnly(0);
+        QSignalSpy changes(RemoteCache::pinEvents(), &RemoteCache::PinEvents::changed);
+        const QString keep = "Always Keep on This Device";
+        const auto actions = contextActions(view, keep);
+        QVERIFY(actions.contains(keep));
+        QVERIFY(!actions.contains("Free Up Space"));
+        QTRY_VERIFY(RemoteCache::isPinned(row));
+        QCOMPARE(changes.size(), 1);
+        QVERIFY(server.catcher.urls.isEmpty());
+        QCOMPARE(server.downloads.size(), 1);
+        QCOMPARE(server.downloads.first(), (QJsonObject{{"op", "download"}, {"remote", row.remote}, {"path", row.remotePath}}));
+        const QString path = m_dir.filePath("offline/Nextcloud/Videos/clip.mp4");
+        QCOMPARE(RemoteCache::offlinePathFor(row), path);
+        QFile copy(path);
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), server.payload);
+        copy.close();
+        QCOMPARE(QFileInfo(path).lastModified().toSecsSinceEpoch(), row.mtime);
+        QCOMPARE(RemoteCache::offlineStats().bytes, server.payload.size());
+        QCOMPARE(RemoteCache::usage().files, 0);
+        RemoteCache::trim(0);
+        RemoteCache::clear();
+        RemoteCache::refreshPinnedIndex();
+        QVERIFY(RemoteCache::isPinned(row));
+
+        // A pin wins even over a live mount. Losing both the mount and
+        // the daemon's download listener must not affect opening or copying.
+        server.close();
+        QTest::keyClick(view, Qt::Key_Return);
+        const QUrl url = QUrl::fromLocalFile(path);
+        QCOMPARE(server.catcher.urls, QList<QUrl>{url});
+        QVERIFY(QFile::remove(local));
+        QTest::keyClick(view, Qt::Key_Return);
+        QCOMPARE(server.catcher.urls, (QList<QUrl>{url, url}));
+        QCOMPARE(server.downloads.size(), 1);
+        view->setFocus();
+        QTRY_VERIFY(view->hasFocus());
+        QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QApplication::clipboard()->mimeData()->urls(), QList<QUrl>{url});
+        QVERIFY(!view->editName());
+
+        const QString cached = RemoteCache::pathFor(row);
+        QVERIFY(QDir().mkpath(QFileInfo(cached).path()));
+        QVERIFY(copy.copy(cached));
+        const auto pinned = contextActions(view, "Free Up Space");
+        QVERIFY(!pinned.contains(keep));
+        QVERIFY(pinned.contains("Properties"));
+        QVERIFY(pinned.contains("Free Up Space"));
+        QVERIFY(!RemoteCache::isPinned(row));
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(!QFileInfo::exists(cached));
+        QVERIFY(!QFileInfo::exists(m_dir.filePath("offline/Nextcloud")));
+        QVERIFY(!QFileInfo::exists(m_dir.filePath("cache/Nextcloud/Videos")));
+        QVERIFY(QDir(m_dir.filePath("offline")).exists());
+    }
+
+    void remotePinSelectionAndFreeFolder()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        auto other = server.row;
+        other["n"] = "other.mp4";
+        other["rpath"] = "Videos/nested/other.mp4";
+        server.extraRows.append(other);
+        server.extraRows.append(QJsonObject{{"remote", "Nextcloud"}, {"rpath", "Videos"}, {"n", "Videos"}, {"d", true}});
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(2));
+        const Row first = *store->cached(0), second = *store->cached(1), folder = *store->cached(2);
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Down, Qt::ShiftModifier);
+        QTest::keyClick(view, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(view->selection().count(), 3);
+        contextActions(view, "Always Keep on This Device");
+        QTRY_VERIFY(RemoteCache::isPinned(second));
+        QVERIFY(RemoteCache::isPinned(first));
+        QCOMPARE(server.downloads.size(), 2);
+        QVERIFY(server.catcher.urls.isEmpty());
+        QVERIFY(RemoteCache::hasPinnedUnder(folder));
+        const QString cached = RemoteCache::pathFor(second);
+        QVERIFY(QDir().mkpath(QFileInfo(cached).path()));
+        QVERIFY(QFile::copy(RemoteCache::offlinePathFor(second), cached));
+        view->selectOnly(2);
+        const auto actions = contextActions(view, "Free Up Space");
+        QVERIFY(!actions.contains("Always Keep on This Device"));
+        QVERIFY(actions.contains("Free Up Space"));
+        QVERIFY(!RemoteCache::isPinned(first));
+        QVERIFY(!RemoteCache::isPinned(second));
+        QVERIFY(!RemoteCache::hasPinnedUnder(folder));
+        QVERIFY(!QFileInfo::exists(m_dir.filePath("offline/Nextcloud")));
+        QVERIFY(!QFileInfo::exists(m_dir.filePath("cache/Nextcloud/Videos")));
+    }
+
+    void remotePinCancelAndSettings()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        const auto complete = server.reply;
+        server.reply = [](QLocalSocket *socket) { socket->write("{\"ok\":true,\"size\":8}\nabc"); };
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        const Row row = *store->cached(0);
+        view->selectOnly(0);
+        contextActions(view, "Always Keep on This Device");
+        QTRY_COMPARE(server.downloads.size(), 1);
+        auto *progress = win.findChild<QProgressBar *>("downloadProgress");
+        QVERIFY(progress && progress->accessibleName().contains("Saving offline"));
+        QTRY_VERIFY(progress->value() > 0);
+        RemoteDownloader duplicate;
+        QSignalSpy failed(&duplicate, &RemoteDownloader::failed);
+        duplicate.start(row, RemoteDownloader::Offline);
+        QCOMPARE(failed.size(), 1);
+        RemoteCache::refreshPinnedIndex();
+        QCOMPARE(RemoteCache::offlineStats().files, 0);
+        win.findChild<QPushButton *>("cancelDownload")->click();
+        QVERIFY(!RemoteCache::isPinned(row));
+        QVERIFY(QDir(m_dir.filePath("offline")).entryList(QDir::Files | QDir::Hidden).isEmpty());
+        server.reply = complete;
+        contextActions(view, "Always Keep on This Device");
+        QTRY_VERIFY(RemoteCache::isPinned(row));
+        OptionsDialog options({});
+        auto *search = options.findChild<QLineEdit *>("settingsSearch");
+        auto *clear = options.findChild<QPushButton *>("freeAllOffline");
+        auto *label = options.findChild<QLabel *>("offlineUsage");
+        QVERIFY(search && clear && label);
+        options.showPage("Keyboard");
+        search->setText("free all offline files");
+        QCOMPARE(options.currentPage(), "General");
+        QVERIFY(clear->isEnabled());
+        QVERIFY(label->text().contains("1 file"));
+        answerYes();
+        clear->click();
+        QVERIFY(!clear->isEnabled());
+        QVERIFY(label->text().contains("0 files"));
+        QVERIFY(!RemoteCache::isPinned(row));
+        QCOMPARE(RemoteCache::offlineStats().files, 0);
+    }
+
+    void remoteOfflineIndexAndSafeDeletion()
+    {
+        Row file;
+        file.remote = "Nextcloud";
+        file.remotePath = "Videos/real.part";
+        Row sibling = file;
+        sibling.remotePath = "Videos2/unrelated";
+        const QString root = m_dir.filePath("offline");
+        for (const auto &path : {root + "/Nextcloud/" + file.remotePath, root + "/Nextcloud/" + sibling.remotePath,
+                                 root + "/interrupted.part"}) {
+            QVERIFY(QDir().mkpath(QFileInfo(path).path()));
+            QFile copy(path);
+            QVERIFY(copy.open(QIODevice::WriteOnly));
+            QCOMPARE(copy.write("data"), 4);
+        }
+        RemoteCache::refreshPinnedIndex();
+        QVERIFY(RemoteCache::isPinned(file));
+        QVERIFY(RemoteCache::isPinned(sibling));
+        QCOMPARE(RemoteCache::offlineStats().files, 2);
+        Row folder = file;
+        folder.isDir = true;
+        folder.remotePath = "Videos/../Videos2";
+        QVERIFY(!RemoteCache::freeSpace(folder));
+        folder.remotePath = "Videos";
+#ifdef Q_OS_UNIX
+        const QString link = root + "/Nextcloud/Videos/link";
+        QVERIFY(QFile::link(root + "/Nextcloud/Videos2", link));
+        Row viaLink = file;
+        viaLink.remotePath = "Videos/link/unrelated";
+        QVERIFY(!RemoteCache::freeSpace(viaLink));
+#endif
+        QVERIFY(RemoteCache::freeSpace(folder));
+        QVERIFY(!RemoteCache::hasPinnedUnder(folder));
+        QVERIFY(!RemoteCache::isPinned(file));
+        const QString untouched = RemoteCache::offlinePathFor(sibling);
+        QVERIFY(QFile::exists(untouched));
+#ifdef Q_OS_UNIX
+        QVERIFY(QFile::remove(link));
+#endif
+        QVERIFY(QFile::remove(untouched));
+        QVERIFY(RemoteCache::isPinned(sibling)); // Paint uses the index, never a stat.
+        QVERIFY(RemoteCache::offlinePathFor(sibling).isEmpty());
+        QVERIFY(!RemoteCache::isPinned(sibling));
     }
 
     void remoteCacheLimitAndPaths()

@@ -1,5 +1,6 @@
 #include "resultsview.h"
 #include "icons.h"
+#include "remotedownload.h"
 #include "theme.h"
 
 #include <QDir>
@@ -115,6 +116,7 @@ private:
 
 ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollArea(parent), m_store(store)
 {
+    connect(RemoteCache::pinEvents(), &RemoteCache::PinEvents::changed, this, [this] { viewport()->update(); });
     // The header only needs something to take its labels from.
     auto *labels = new QStandardItemModel(0, ColCount, this);
     labels->setHorizontalHeaderLabels({tr("Name"), tr("Path"), tr("Size"), tr("Modified")});
@@ -563,7 +565,9 @@ void ResultsView::paintRow(QPainter &p, qint64 r, const QRect &rect)
         case ColPath:
             p.setPen(dim);
             if (row->isRemote()) {
-                Icons::paint(p, Icons::Cloud, QRectF(cell.left(), cell.center().y() - 8, 16, 16), row->gone ? dim : c.accentText);
+                const bool pinned = RemoteCache::isPinned(*row);
+                Icons::paint(p, pinned ? Icons::CloudPinned : Icons::Cloud, QRectF(cell.left(), cell.center().y() - 8, 16, 16),
+                             row->gone ? dim : (pinned ? c.success : c.accentText));
                 cell.adjust(22, 0, 0, 0);
             }
             drawCellText(p, cell, row->isRemote() ? row->dir : displayDir(row->dir), Qt::AlignLeft, Qt::ElideMiddle, false);

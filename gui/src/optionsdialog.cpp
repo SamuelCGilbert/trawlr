@@ -176,7 +176,8 @@ OptionsDialog::OptionsDialog(const QList<CommandInfo> &commands, QWidget *parent
     body->addWidget(leftWidget);
     body->addLayout(right, 1);
 
-    addPage(tr("General"), tr("settings preferences startup launch instance single windows tray notification area background double click path folder nextcloud webdav remote file cache downloads clear cache size limit MB"), buildGeneralPage(), [this] {
+    addPage(tr("General"), tr("settings preferences startup launch instance single windows tray notification area background double click path folder "
+                              "nextcloud webdav remote file cache downloads clear cache size limit MB offline files free up space always keep on this device pinned"), buildGeneralPage(), [this] {
         m_multiple->setChecked(false);
         m_tray->setChecked(true);
         m_pathClick->setCurrentIndex(0);
@@ -367,7 +368,35 @@ QWidget *OptionsDialog::buildGeneralPage()
     cache->addWidget(clear);
     layout->addLayout(cache);
     layout->addWidget(hintLabel(tr("When the cache fills up, Trawlr removes the least recently used downloads first. "
-                                   "Clearing the cache leaves the originals on the server."), page));
+                                   "Clearing the cache leaves offline files and server originals in place."), page));
+    layout->addSpacing(8);
+    auto *offline = new QHBoxLayout;
+    auto *offlineLabel = new QLabel(page);
+    offlineLabel->setObjectName("offlineUsage");
+    auto *freeAll = new QPushButton(tr("Free All Offline Files…"), page);
+    freeAll->setObjectName("freeAllOffline");
+    freeAll->setToolTip(tr("Free all offline files saved with Always Keep on This Device"));
+    auto updateOffline = [offlineLabel, freeAll] {
+        const auto usage = RemoteCache::offlineStats();
+        const QLocale locale;
+        const auto size = locale.formattedDataSize(usage.bytes, 1, QLocale::DataSizeTraditionalFormat);
+        offlineLabel->setText(usage.files == 1 ? tr("Offline files: 1 file (%1)").arg(size)
+                                               : tr("Offline files: %1 files (%2)").arg(locale.toString(usage.files), size));
+        freeAll->setEnabled(usage.files > 0);
+    };
+    updateOffline();
+    connect(RemoteCache::pinEvents(), &RemoteCache::PinEvents::changed, page, updateOffline);
+    connect(freeAll, &QPushButton::clicked, this, [this] {
+        if (QMessageBox::question(this, tr("Free All Offline Files"),
+                                  tr("Remove all offline copies from this device? The originals will stay on the server."),
+                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes
+            && !RemoteCache::clearAllOffline())
+            QMessageBox::warning(this, tr("Free All Offline Files"), tr("Some offline copies could not be removed."));
+    });
+    offline->addWidget(offlineLabel);
+    offline->addStretch();
+    offline->addWidget(freeAll);
+    layout->addLayout(offline);
     layout->addStretch(1);
     return page;
 }

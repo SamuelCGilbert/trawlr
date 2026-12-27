@@ -52,7 +52,13 @@ const PROPFIND_ETAG_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 pub struct SavedRemote {
     pub name: String,
     #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
     pub etags: HashMap<String, String>,
+}
+
+pub fn remote_fingerprint(r: &ResolvedRemote) -> String {
+    format!("{}:{}:{}:{}:{:?}", r.name, r.kind.as_str(), r.dav_url, r.username, r.exclude)
 }
 
 /// One entry returned by a WebDAV directory listing.
@@ -209,11 +215,14 @@ impl RemoteManager {
         if self.remotes.is_empty() {
             return;
         }
-        let mut map: HashMap<String, HashMap<String, String>> = saved.into_iter().map(|s| (s.name, s.etags)).collect();
+        let mut map: HashMap<String, SavedRemote> = saved.into_iter().map(|s| (s.name.clone(), s)).collect();
         let mut rt = self.runtime.write();
         for (i, r) in self.remotes.iter().enumerate() {
-            if let Some(etags) = map.remove(&r.name) {
-                rt[i].etags = etags;
+            if let Some(s) = map.remove(&r.name) {
+                let want_fp = remote_fingerprint(r);
+                if s.fingerprint.is_empty() || s.fingerprint == want_fp {
+                    rt[i].etags = s.etags;
+                }
             }
             if let Some(root_id) = find_remote_root(idx, r.root_name.as_bytes()) {
                 let (files, folders) = count_subtree(idx, root_id);
@@ -226,13 +235,44 @@ impl RemoteManager {
         }
     }
 
+    /// Copy any still-matching remote subtrees from a previously loaded index
+    /// into `dst` (e.g. after a local-only config change rebuilt local disks),
+    /// restoring their saved etags so Nextcloud does not have to be re-walked.
+    pub fn carry_over(&self, prev_idx: &Index, prev_saved: &[SavedRemote], dst: &mut Index) -> bool {
+        if self.remotes.is_empty() {
+            return false;
+        }
+        let saved_map: HashMap<&str, &SavedRemote> = prev_saved.iter().map(|s| (s.name.as_str(), s)).collect();
+        let mut rt = self.runtime.write();
+        let mut any = false;
+        for (i, r) in self.remotes.iter().enumerate() {
+            let Some(s) = saved_map.get(r.name.as_str()) else { continue };
+            let want_fp = remote_fingerprint(r);
+            if !s.fingerprint.is_empty() && s.fingerprint != want_fp {
+                continue;
+            }
+            let Some(src_root) = find_remote_root(prev_idx, r.root_name.as_bytes()) else { continue };
+            let fs = REMOTE_FS_BASE.saturating_add(i as u16);
+            let new_root = dst.copy_remote_root_from(prev_idx, src_root, fs);
+            let (files, folders) = count_subtree(dst, new_root);
+            rt[i].etags = s.etags.clone();
+            rt[i].files = files;
+            rt[i].folders = folders;
+            if files > 0 || folders > 0 {
+                rt[i].state = "ready";
+            }
+            any = true;
+        }
+        any
+    }
+
     /// Snapshot persisted folder etags for writing to `index.db`.
     pub fn saved(&self) -> Vec<SavedRemote> {
         let rt = self.runtime.read();
         self.remotes
             .iter()
             .enumerate()
-            .map(|(i, r)| SavedRemote { name: r.name.clone(), etags: rt[i].etags.clone() })
+            .map(|(i, r)| SavedRemote { name: r.name.clone(), fingerprint: remote_fingerprint(r), etags: rt[i].etags.clone() })
             .collect()
     }
 

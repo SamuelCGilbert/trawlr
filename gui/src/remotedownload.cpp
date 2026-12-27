@@ -14,20 +14,21 @@
 // Multiple windows share this cache. Never serve, evict or clear an active
 // partial file, even if another remote file really has a ".part" suffix.
 static QSet<QString> partials;
+static QSet<QString> activePins;
 
-static QString cacheRoot()
+static QString storageRoot(const char *variable, QStandardPaths::StandardLocation generic,
+                           QStandardPaths::StandardLocation fallback, const QString &suffix)
 {
-    QString path = qEnvironmentVariable("TRAWLR_CACHE_DIR");
+    QString path = qEnvironmentVariable(variable);
     if (path.isEmpty()) {
-        path = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        path = QStandardPaths::writableLocation(generic);
         if (!path.isEmpty())
-            path += QStringLiteral("/trawlr/remotes");
-        else {
-            path = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-            if (path.isEmpty())
-                return {};
-            path += QStringLiteral("/remotes");
-        }
+            path += QStringLiteral("/trawlr");
+        else
+            path = QStandardPaths::writableLocation(fallback);
+        if (path.isEmpty())
+            return {};
+        path += suffix;
     }
     path = QDir::cleanPath(path);
     const QFileInfo info(path);
@@ -36,10 +37,19 @@ static QString cacheRoot()
     return path;
 }
 
-QString RemoteCache::pathFor(const Row &row)
+static QString cacheRoot()
 {
-    QString path = cacheRoot();
-    if (path.isEmpty() || row.isDir)
+    return storageRoot("TRAWLR_CACHE_DIR", QStandardPaths::GenericCacheLocation, QStandardPaths::CacheLocation, "/remotes");
+}
+
+static QString offlineRoot()
+{
+    return storageRoot("TRAWLR_OFFLINE_DIR", QStandardPaths::GenericDataLocation, QStandardPaths::AppDataLocation, "/offline");
+}
+
+static QString storagePath(QString path, const Row &row)
+{
+    if (path.isEmpty())
         return {};
     QStringList parts = row.remotePath.split('/');
     parts.prepend(row.remote);
@@ -52,6 +62,11 @@ QString RemoteCache::pathFor(const Row &row)
             return {};
     }
     return path;
+}
+
+QString RemoteCache::pathFor(const Row &row)
+{
+    return row.isDir ? QString() : storagePath(cacheRoot(), row);
 }
 
 QString RemoteCache::lookup(const Row &row)
@@ -72,10 +87,9 @@ QString RemoteCache::lookup(const Row &row)
     return path;
 }
 
-static RemoteCache::Usage scanCache(QList<QFileInfo> *files = nullptr)
+static RemoteCache::Usage scanFiles(const QString &root, QList<QFileInfo> *files = nullptr, QSet<QString> *keys = nullptr)
 {
     RemoteCache::Usage usage;
-    const QString root = cacheRoot();
     if (root.isEmpty())
         return usage;
     QDirIterator it(root, QDir::Files | QDir::NoSymLinks | QDir::Hidden, QDirIterator::Subdirectories);
@@ -84,6 +98,14 @@ static RemoteCache::Usage scanCache(QList<QFileInfo> *files = nullptr)
         const QFileInfo file = it.fileInfo();
         if (partials.contains(file.filePath()))
             continue;
+        // Both stores use <remote>/<path>. A top-level .part left by a
+        // crash is neither a saved remote file nor part of offline usage.
+        if (file.filePath().indexOf('/', root.size() + 1) < 0)
+            continue;
+        if (keys) {
+            keys->insert(file.filePath().mid(root.size() + 1));
+            continue;
+        }
         usage.bytes += file.size();
         ++usage.files;
         if (files)
@@ -94,13 +116,13 @@ static RemoteCache::Usage scanCache(QList<QFileInfo> *files = nullptr)
 
 RemoteCache::Usage RemoteCache::usage()
 {
-    return scanCache();
+    return scanFiles(cacheRoot());
 }
 
 void RemoteCache::clear()
 {
     QList<QFileInfo> files;
-    scanCache(&files);
+    scanFiles(cacheRoot(), &files);
     for (const QFileInfo &file : std::as_const(files))
         QFile::remove(file.filePath());
 }
@@ -108,7 +130,7 @@ void RemoteCache::clear()
 void RemoteCache::trim(qint64 maxBytes, const QString &keep)
 {
     QList<QFileInfo> files;
-    qint64 bytes = scanCache(&files).bytes;
+    qint64 bytes = scanFiles(cacheRoot(), &files).bytes;
     if (bytes <= maxBytes)
         return;
     std::sort(files.begin(), files.end(), [](const QFileInfo &a, const QFileInfo &b) { return a.lastRead() < b.lastRead(); });
@@ -119,6 +141,139 @@ void RemoteCache::trim(qint64 maxBytes, const QString &keep)
         if (bytes <= maxBytes)
             break;
     }
+}
+
+// ResultsView connects to pinEvents() during construction, preloading this
+// shared index before the first paint. Only GUI-thread actions modify it.
+static QSet<QString> readPins()
+{
+    QSet<QString> keys;
+    scanFiles(offlineRoot(), nullptr, &keys);
+    return keys;
+}
+
+static QSet<QString> &pinnedKeys()
+{
+    static QSet<QString> keys = readPins();
+    return keys;
+}
+
+RemoteCache::PinEvents *RemoteCache::pinEvents()
+{
+    pinnedKeys();
+    static PinEvents events;
+    return &events;
+}
+
+void RemoteCache::refreshPinnedIndex()
+{
+    auto &keys = pinnedKeys();
+    keys = readPins();
+    emit pinEvents()->changed();
+}
+
+static QString pinKey(const Row &row)
+{
+    return row.remote + '/' + row.remotePath;
+}
+
+bool RemoteCache::isPinned(const Row &row)
+{
+    return row.isRemote() && !row.isDir && pinnedKeys().contains(pinKey(row));
+}
+
+bool RemoteCache::hasPinnedUnder(const Row &folder)
+{
+    if (!folder.isRemote() || !folder.isDir)
+        return false;
+    const QString prefix = pinKey(folder) + '/';
+    const auto &keys = pinnedKeys();
+    return std::any_of(keys.cbegin(), keys.cend(), [&prefix](const QString &key) { return key.startsWith(prefix); });
+}
+
+QString RemoteCache::offlinePathFor(const Row &row)
+{
+    if (!isPinned(row))
+        return {};
+    const QString path = storagePath(offlineRoot(), row);
+    if (!path.isEmpty() && QFileInfo(path).isFile())
+        return path;
+    // The user may have removed a copy outside Trawlr.
+    pinnedKeys().remove(pinKey(row));
+    emit pinEvents()->changed();
+    return {};
+}
+
+RemoteCache::Usage RemoteCache::offlineStats()
+{
+    return scanFiles(offlineRoot());
+}
+
+// Never follow links or remove another window's in-progress transfer.
+static bool removeContents(const QString &path)
+{
+    const QDir dir(path);
+    if (dir.exists() && !dir.isReadable())
+        return false;
+    bool ok = true;
+    const auto entries = dir.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+    for (const QFileInfo &entry : entries) {
+        const QString child = entry.filePath();
+        if (entry.isJunction() || partials.contains(child))
+            continue;
+        if (entry.isDir()) {
+            ok &= removeContents(child);
+            dir.rmdir(child); // Can still contain a partial.
+        } else if (entry.isFile()) {
+            ok &= QFile::remove(child);
+        }
+    }
+    return ok;
+}
+
+static bool removeCopy(const QString &root, const Row &row)
+{
+    const QString path = storagePath(root, row);
+    if (path.isEmpty())
+        return false;
+    if (row.isDir) {
+        if (!removeContents(path))
+            return false;
+    } else if (QFileInfo::exists(path) && !QFile::remove(path)) {
+        return false;
+    }
+    QString dir = row.isDir ? path : QFileInfo(path).path();
+    while (dir != root && QDir().rmdir(dir))
+        dir = QFileInfo(dir).path();
+    return true;
+}
+
+bool RemoteCache::freeSpace(const Row &row)
+{
+    const bool cached = removeCopy(cacheRoot(), row);
+    if (!removeCopy(offlineRoot(), row)) {
+        refreshPinnedIndex();
+        return false;
+    }
+    const QString key = pinKey(row);
+    if (row.isDir) {
+        const QString prefix = key + '/';
+        if (pinnedKeys().removeIf([&prefix](const QString &k) { return k.startsWith(prefix); }))
+            emit pinEvents()->changed();
+    } else if (pinnedKeys().remove(key)) {
+        emit pinEvents()->changed();
+    }
+    return cached;
+}
+
+bool RemoteCache::clearAllOffline()
+{
+    const QString root = offlineRoot();
+    if (root.isEmpty())
+        return false;
+    const bool ok = removeContents(root);
+    refreshPinnedIndex();
+    return ok && pinnedKeys().isEmpty();
 }
 
 RemoteDownloader::RemoteDownloader(QObject *parent) : QObject(parent)
@@ -138,16 +293,21 @@ RemoteDownloader::~RemoteDownloader()
     cancel();
 }
 
-void RemoteDownloader::start(const Row &row)
+void RemoteDownloader::start(const Row &row, Destination destination)
 {
-    m_path = RemoteCache::pathFor(row);
-    if (m_path.isEmpty())
+    const QString root = destination == Offline ? offlineRoot() : cacheRoot();
+    m_path = storagePath(root, row);
+    if (row.isDir || m_path.isEmpty())
         return fail(tr("Invalid remote file path."));
-    if (!QDir().mkpath(QFileInfo(m_path).path()))
-        return fail(tr("Could not create the cache folder."));
-    QString part = m_path + QStringLiteral(".part");
-    if (partials.contains(part))
+    // Keep offline partials outside the remote trees, so a crash can never
+    // turn an incomplete transfer into a pin (even for real .part files).
+    QString part = destination == Offline
+        ? root + '/' + QUuid::createUuid().toString(QUuid::Id128) + ".part"
+        : m_path + QStringLiteral(".part");
+    if (partials.contains(part) || activePins.contains(m_path))
         return fail(tr("This file is downloading in another window."));
+    if (!QDir().mkpath(QFileInfo(part).path()))
+        return fail(tr("Could not create the cache folder."));
     // A .part sibling can itself be a real cached file or a leftover from a crash.
     if (QFileInfo::exists(part))
         part = m_path + '.' + QUuid::createUuid().toString(QUuid::Id128) + ".part";
@@ -155,6 +315,10 @@ void RemoteDownloader::start(const Row &row)
     if (!m_part.open(QIODevice::WriteOnly | QIODevice::NewOnly))
         return fail(m_part.errorString());
     partials.insert(part);
+    if (destination == Offline) {
+        m_pin = row;
+        activePins.insert(m_path);
+    }
 #ifdef Q_OS_UNIX
     if (!m_part.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
         return fail(m_part.errorString());
@@ -180,6 +344,7 @@ void RemoteDownloader::cancel()
     m_socket.abort();
     if (m_part.isOpen()) {
         partials.remove(m_part.fileName());
+        activePins.remove(m_path);
         m_part.remove();
     }
 }
@@ -236,6 +401,12 @@ void RemoteDownloader::finish()
         return fail(m_part.errorString());
     if (m_mtime > 0 && !m_part.setFileTime(QDateTime::fromSecsSinceEpoch(m_mtime), QFileDevice::FileModificationTime))
         return fail(m_part.errorString());
+    if (m_pin.isRemote()) {
+        // A concurrent cleanup may have pruned the parent during the transfer.
+        if (storagePath(offlineRoot(), m_pin) != m_path || !QDir().mkpath(QFileInfo(m_path).path()))
+            return fail(tr("Could not create the offline folder."));
+        activePins.remove(m_path);
+    }
     m_part.close();
     partials.remove(m_part.fileName());
     // Unlike QFile::rename, this atomically replaces an older cached version.
@@ -244,6 +415,10 @@ void RemoteDownloader::finish()
     if (error) {
         m_part.remove();
         return fail(tr("Could not replace the cached file."));
+    }
+    if (m_pin.isRemote()) {
+        pinnedKeys().insert(pinKey(m_pin));
+        emit RemoteCache::pinEvents()->changed();
     }
     emit finished(m_path);
 }
