@@ -336,11 +336,20 @@ For Nextcloud, `trawlrd` uses Nextcloud's bubbling folder `oc:etag`: each poll s
 in `index.db`, so restarts stay instant and searches keep working offline.
 
 When you open a remote result in Trawlr:
-- If `local_path` is set and the file exists there (e.g. via a partial sync, `rclone mount`, or
-  Windows virtual files), Trawlr opens the local file directly.
+- If you pinned the file locally (**right-click → Always Keep on This Device**), Trawlr opens the
+  offline copy in `~/.local/share/trawlr/offline/` immediately, even with no network. Pinned items
+  show a green cloud-check icon and are never auto-evicted; **right-click → Free Up Space** removes
+  the local copy (and **Options → General** shows total offline usage with a bulk clear button).
+- Else if `local_path` is set and the file exists there (for example via a partial sync, an
+  `rclone mount` with `--vfs-cache-mode full` for instant Range-streaming of large videos, or
+  Windows virtual files), Trawlr opens that local path directly.
 - Otherwise, `trawlr-gui` downloads the file on demand through `trawlrd` into its local cache (with
   a configurable cache cap under **Options → General**) and opens it in your default desktop app.
 - On the command line, `trawlr --fetch Nextcloud:/path/to/file -o file` downloads a remote file.
+
+If you pair `[[remote]]` with an `rclone mount` on Linux, exclude `~/.cache/rclone`,
+`~/.cache/trawlr`, and `~/.local/share/trawlr/offline` (plus any local Nextcloud sync folder) in
+`exclude` so cached/offline copies do not show up alongside `Nextcloud:/...`.
 
 On Linux, `trawlrd.service` blocks network access by default (`PrivateNetwork=yes`). To enable
 `[[remote]]` in system mode, install [`dist/trawlrd-remote.conf`](dist/trawlrd-remote.conf) to
