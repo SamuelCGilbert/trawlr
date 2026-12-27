@@ -204,8 +204,10 @@ so `photos 2024` finds files in a folder named Photos with 2024 in their name.
 To hide a folder you are not interested in, right-click any result in it and choose **Exclude from
 Results**, then the folder (the menu lists every folder the result is in). The folder and everything
 in it is left out of every search, and the status bar says how many folders are excluded. They are
-listed under **Options → Search**, where you can remove them or add more. This only changes your
-results; to stop indexing a folder for everyone, use `exclude` in the configuration (below).
+listed under **Options → Search**, where you can remove them or add more. To look in them anyway
+for one search, add `excluded:` to it (`excluded: report`); the status bar then says the excluded
+folders are included. This only changes your results; to stop indexing a folder for everyone, use
+`exclude` in the configuration (below), and nothing in such a folder can be found.
 
 ### One window or many
 
@@ -286,6 +288,7 @@ Most of the time plain text is enough: `tax 2025` finds names with both words, a
 | `audio:` `video:` `pic:` `doc:` `zip:` `exe:` | by kind |
 | `parent:/some/folder` | directly inside that folder |
 | `empty:` | empty folders |
+| `excluded:` | look in the folders you excluded from results too |
 | `case:` `path:` `regex:` `ww:` `wfn:` `startwith:` `endwith:` | per-term: match case, match the path, regular expression, whole word, whole name, prefix, suffix |
 
 Matching is case-insensitive unless asked otherwise. Results are sorted by name by default.

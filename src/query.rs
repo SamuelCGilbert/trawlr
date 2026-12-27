@@ -223,6 +223,8 @@ pub struct Compiled {
     root: Node,
     driver: Option<Finder<'static>>,
     path_leaves: usize,
+    /// The search said `excluded:`: leave the client's excluded folders in.
+    include_excluded: bool,
     /// Index epoch the query was compiled against (`parent:` holds an id).
     pub epoch: u64,
 }
@@ -406,6 +408,7 @@ struct Parser<'a> {
     depth: usize,
     terms: usize,
     patterns: usize,
+    include_excluded: bool,
 }
 
 // What one search may ask for. A search comes from any user allowed to
@@ -579,6 +582,8 @@ impl Parser<'_> {
                 }
                 "exe" => filters.push(Node::Leaf(ext_list(EXE))),
                 "empty" => filters.push(Node::Leaf(Leaf::EmptyDir)),
+                // Not a filter: the whole search looks in excluded folders too.
+                "excluded" | "withexcluded" => self.include_excluded = true,
                 "ext" => {
                     filters.push(Node::Leaf(ext_list(value)));
                     rest = "";
@@ -845,7 +850,7 @@ pub fn compile(text: &str, opts: QueryOpts, idx: &Index) -> Result<Compiled, Str
     if toks.len() > MAX_TOKENS {
         return Err("the search is too long".into());
     }
-    let mut p = Parser { toks, pos: 0, opts, idx, path_leaves: 0, depth: 0, terms: 0, patterns: 0 };
+    let mut p = Parser { toks, pos: 0, opts, idx, path_leaves: 0, depth: 0, terms: 0, patterns: 0, include_excluded: false };
     let mut root = p.parse_and()?;
     // Stray closers: keep going so `a > b` still searches for both.
     while p.pos < p.toks.len() {
@@ -854,13 +859,16 @@ pub fn compile(text: &str, opts: QueryOpts, idx: &Index) -> Result<Compiled, Str
         root = Node::And(vec![root, more]);
     }
     let driver = pick_driver(&root).map(|l| Finder::new(&l).into_owned());
-    Ok(Compiled { root, driver, path_leaves: p.path_leaves, epoch: idx.epoch })
+    Ok(Compiled { root, driver, path_leaves: p.path_leaves, include_excluded: p.include_excluded, epoch: idx.epoch })
 }
 
 impl Compiled {
     /// Leave out these folders and everything in them. Folders that do not
-    /// exist (now) are ignored.
+    /// exist (now) are ignored. A search with `excluded:` keeps them.
     pub fn excluding(mut self, folders: &[String], idx: &Index) -> Compiled {
+        if self.include_excluded {
+            return self;
+        }
         let mut dirs: Vec<u32> = folders.iter().take(MAX_EXCLUDED).filter_map(|f| idx.resolve_path(f.as_bytes())).filter(|&d| idx.is_dir(d)).collect();
         dirs.sort_unstable();
         dirs.dedup();
@@ -1162,6 +1170,11 @@ mod tests {
         assert_eq!(ex("file:", &["/home/sal/src", "/home/sal/nope"]), run(&idx, "file: !path:src/"));
         assert_eq!(ex("ma", &["/home/sal/src/project"]), [] as [&str; 0]);
         assert_eq!(ex("ma", &["/home/sal/downloads"]), ["main.rs", "Makefile"]);
+        // `excluded:` brings them back, anywhere in the search and with a term after it.
+        assert_eq!(ex("excluded: project", &["/home/sal/src"]), run(&idx, "project"));
+        assert_eq!(ex("excluded:ma", &["/home/sal/src/project"]), run(&idx, "ma"));
+        assert_eq!(ex("file: <excluded: | x>", &["/home/sal/src"]), run(&idx, "file:"));
+        assert_eq!(ex("withexcluded: ma", &["/home/sal/src/project"]), run(&idx, "ma"));
     }
 
     #[test]

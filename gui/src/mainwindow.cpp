@@ -90,6 +90,16 @@ static QStringList highlightTerms(const QString &text, bool regex)
     return terms;
 }
 
+// Whether the search has `excluded:`, which the service reads as "look in the
+// excluded folders too". With regex on, the whole box is one pattern.
+static bool searchesExcluded(const QueryParams &p)
+{
+    if (p.regex)
+        return false;
+    static const QRegularExpression re(QStringLiteral("(?:^|[\\s<|!:])(?:with)?excluded:"), QRegularExpression::CaseInsensitiveOption);
+    return re.match(p.text).hasMatch();
+}
+
 MainWindow::MainWindow(const QString &initialSearch, QWidget *parent) : QMainWindow(parent)
 {
     Theme::ensure();
@@ -835,7 +845,9 @@ void MainWindow::updateStatusBar()
         // Say so, or the missing results are a mystery later.
         const qsizetype excluded = m_store->params().exclude.size();
         if (excluded > 0)
-            text += QStringLiteral("  ·  ") + (excluded == 1 ? tr("1 folder excluded") : tr("%1 folders excluded").arg(excluded));
+            text += QStringLiteral("  ·  ") + (searchesExcluded(m_store->params()) ? tr("excluded folders included")
+                                               : excluded == 1                    ? tr("1 folder excluded")
+                                                                                  : tr("%1 folders excluded").arg(excluded));
     }
     m_countLabel->setText(text);
 
@@ -1401,6 +1413,7 @@ void MainWindow::showSyntaxHelp()
           {"folder:", tr("Only folders (file: for only files)")},
           {"pic:", tr("By kind: audio: video: pic: doc: zip: exe:")},
           {"parent:/etc", tr("Directly inside that folder")},
+          {"excluded: report", tr("Look in the folders excluded from results too")},
           {"empty:", tr("Empty folders")}}},
         {tr("For one term"),
          {{"case:README", tr("Match case")},
