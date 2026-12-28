@@ -1,6 +1,10 @@
 #include "platform.h"
 
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusPendingReply>
+#include <QDBusReply>
+#include <QDBusUnixFileDescriptor>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDesktopServices>
@@ -14,6 +18,8 @@
 #include <QTextStream>
 #include <QUrl>
 #include <algorithm>
+#include <fcntl.h>
+#include <unistd.h>
 
 static std::function<bool(const QUrl &, const QString &)> g_streamTestHandler;
 static std::function<bool(const QString &)> g_openWithTestHandler;
@@ -414,16 +420,59 @@ void Platform::openLocal(QObject *, const QString &path, std::function<void(bool
         done(ok);
 }
 
+static const QString kPortalService = QStringLiteral("org.freedesktop.portal.Desktop");
+
 bool Platform::hasOpenWith()
 {
-    return bool(g_openWithTestHandler);
+    if (g_openWithTestHandler)
+        return true;
+    // The desktop portal's OpenURI.OpenFile with "ask" shows the desktop's own
+    // app chooser (KDE, GNOME and others). The portal starts on demand, so
+    // look for it among the activatable names too, not only the running ones.
+    static const bool available = [] {
+        QDBusConnection bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected() || !bus.interface())
+            return false;
+        if (bus.interface()->isServiceRegistered(kPortalService))
+            return true;
+        const QDBusReply<QStringList> names = bus.interface()->call(QStringLiteral("ListActivatableNames"));
+        return names.isValid() && names.value().contains(kPortalService);
+    }();
+    return available;
 }
 
-void Platform::openWith(QObject *, const QString &path, std::function<void(bool)> done)
+void Platform::openWith(QObject *ctx, const QString &path, std::function<void(bool)> done)
 {
-    const bool ok = g_openWithTestHandler ? g_openWithTestHandler(path) : false;
-    if (done)
-        done(ok);
+    if (g_openWithTestHandler) {
+        const bool ok = g_openWithTestHandler(path);
+        if (done)
+            done(ok);
+        return;
+    }
+    const QByteArray native = QFile::encodeName(path);
+    int fd = ::open(native.constData(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        fd = ::open(native.constData(), O_PATH | O_CLOEXEC);
+    if (fd < 0) {
+        if (done)
+            done(false);
+        return;
+    }
+    QDBusMessage m = QDBusMessage::createMethodCall(kPortalService, QStringLiteral("/org/freedesktop/portal/desktop"),
+                                                    QStringLiteral("org.freedesktop.portal.OpenURI"), QStringLiteral("OpenFile"));
+    QVariantMap options;
+    options.insert(QStringLiteral("ask"), true);
+    // QDBusUnixFileDescriptor dups the descriptor, so ours can close now.
+    m << QString() << QVariant::fromValue(QDBusUnixFileDescriptor(fd)) << options;
+    ::close(fd);
+    // The chooser is modal for the portal, not for us, so wait without blocking:
+    // the call returns as soon as the portal has taken the request.
+    auto *w = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(m, 5 * 60 * 1000), ctx);
+    QObject::connect(w, &QDBusPendingCallWatcher::finished, ctx, [w, done] {
+        w->deleteLater();
+        if (done)
+            done(!w->isError());
+    });
 }
 
 void Platform::allowForeground() {}

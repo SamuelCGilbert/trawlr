@@ -59,7 +59,7 @@ bool freeUpSyncedSpace(const QString &path);
 void openLocal(QObject *ctx, const QString &path, std::function<void(bool)> done);
 
 // Whether this platform exposes a native "Open With..." chooser dialog
-// (Windows' SHOpenWithDialog).
+// (Windows' SHOpenWithDialog, the desktop portal's app chooser on Linux).
 bool hasOpenWith();
 
 // Show the system's "Open With..." dialog for a local file, letting the user
