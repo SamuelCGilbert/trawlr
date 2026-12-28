@@ -82,6 +82,8 @@ private:
 
     // With `thenHide`, the window goes out of the way once the item is open.
     void openSelected(bool thenHide = false);
+    // Open a local file in its default app without blocking the window.
+    void openLocalPath(const QString &path, std::function<void(bool)> then = {});
     void queueDownload(const Row &row, bool pin);
     void startDownload();
     void advanceDownload(bool opened);

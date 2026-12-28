@@ -62,6 +62,19 @@ void Platform::showProperties(QObject *ctx, const QStringList &paths)
 
 void Platform::openFullDiskAccessSettings() {}
 
+bool Platform::isCloudPlaceholder(const QString &)
+{
+    return false;
+}
+
+void Platform::openLocal(QObject *, const QString &path, std::function<void(bool)> done)
+{
+    // Desktop portals and xdg-open start the app without waiting for it.
+    const bool ok = QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    if (done)
+        done(ok);
+}
+
 void Platform::allowForeground() {}
 
 bool Platform::hasStartAtLogin()

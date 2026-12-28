@@ -26,6 +26,10 @@ struct Row {
     bool isRemote() const { return !remote.isEmpty(); }
     // For actions only. Checking a mount can block, so never call this when painting.
     QString onDiskPath() const;
+    // onDiskPath() for opening and reading: empty too when a remote file's
+    // local copy is a cloud placeholder that the sync client would download
+    // first, so Trawlr fetches it itself and the window stays responsive.
+    QString openablePath() const;
 
     // A folder at the top ("/", "C:\") already ends in the separator.
     QString path() const { return dir.endsWith(Platform::separator()) ? dir + name : dir + Platform::separator() + name; }

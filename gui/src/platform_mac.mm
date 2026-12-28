@@ -11,6 +11,7 @@
 #include <QUrl>
 
 #import <AppKit/AppKit.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 QString Platform::daemonSocket()
@@ -68,6 +69,21 @@ void Platform::showProperties(QObject *, const QStringList &paths)
         return;
     args << QStringLiteral("-e") << QStringLiteral("tell application \"Finder\" to activate");
     QProcess::startDetached(QStringLiteral("/usr/bin/osascript"), args);
+}
+
+bool Platform::isCloudPlaceholder(const QString &path)
+{
+    // stat reads metadata only; it does not materialize a dataless file.
+    struct stat st;
+    return ::stat(QFile::encodeName(path).constData(), &st) == 0 && flagsMeanDataless(st.st_flags);
+}
+
+void Platform::openLocal(QObject *, const QString &path, std::function<void(bool)> done)
+{
+    // Launch Services starts the app without waiting for it.
+    const bool ok = QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    if (done)
+        done(ok);
 }
 
 void Platform::allowForeground() {}

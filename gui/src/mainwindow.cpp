@@ -919,10 +919,11 @@ void MainWindow::openSelected(bool thenHide)
             return;
         const auto before = m_downloads.size();
         bool opened = false;
+        QStringList local;
         for (const Row &r : rows) {
             QString path = RemoteCache::offlinePathFor(r);
             if (path.isEmpty())
-                path = r.onDiskPath();
+                path = r.openablePath();
             if (path.isEmpty() && r.isDir) {
                 if (openWeb(r))
                     opened = true;
@@ -933,18 +934,40 @@ void MainWindow::openSelected(bool thenHide)
             if (path.isEmpty())
                 path = RemoteCache::lookup(r);
             if (!path.isEmpty()) {
-                opened |= QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                local << path;
                 continue;
             }
             queueDownload(r, false);
         }
-        if (m_downloads.size() > before) {
+        const bool downloading = m_downloads.size() > before;
+        if (downloading) {
             m_downloads.last().thenHide = thenHide;
             if (before == 0)
                 startDownload();
         } else if (opened && thenHide) {
             dismissAfterOpening();
         }
+        // Local files open off the window's thread (see Platform::openLocal):
+        // hide once, when the first one has opened, unless a download or a
+        // web link has seen to that.
+        auto hide = std::make_shared<bool>(thenHide && !downloading && !opened);
+        for (const QString &path : local)
+            openLocalPath(path, [this, hide](bool ok) {
+                if (ok && *hide) {
+                    *hide = false;
+                    dismissAfterOpening();
+                }
+            });
+    });
+}
+
+void MainWindow::openLocalPath(const QString &path, std::function<void(bool)> then)
+{
+    Platform::openLocal(this, path, [this, path, then = std::move(then)](bool ok) {
+        if (!ok)
+            statusBar()->showMessage(tr("Could not open %1").arg(QDir::toNativeSeparators(path)), 8000);
+        if (then)
+            then(ok);
     });
 }
 
@@ -1036,7 +1059,13 @@ void MainWindow::startDownload()
         if (pin)
             return advanceDownload(false);
         RemoteCache::trim(OptionsDialog::remoteCacheLimit(), path);
-        advanceDownload(QDesktopServices::openUrl(QUrl::fromLocalFile(path)));
+        // Hide after opening only if this was the last download waiting.
+        const bool hide = m_downloads.first().thenHide && m_downloads.size() == 1;
+        advanceDownload(false);
+        openLocalPath(path, [this, hide](bool ok) {
+            if (ok && hide)
+                dismissAfterOpening();
+        });
     });
     download->start(row, pin ? RemoteDownloader::Offline : RemoteDownloader::Temporary);
 }
