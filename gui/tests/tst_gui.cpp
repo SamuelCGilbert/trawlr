@@ -1267,6 +1267,10 @@ private slots:
         QTest::keyClick(view, Qt::Key_Return);
         QCOMPARE(server.catcher.urls, (QList<QUrl>{url, url}));
         QCOMPARE(server.downloads.size(), 1);
+        // The context menu earlier can leave the window inactive (macOS),
+        // and only the active window takes focus and shortcuts.
+        win.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&win));
         view->setFocus();
         QTRY_VERIFY(view->hasFocus());
         QTest::keyClick(view, Qt::Key_C, Qt::ControlModifier);
