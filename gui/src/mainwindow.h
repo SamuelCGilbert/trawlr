@@ -84,7 +84,10 @@ private:
     void openSelected(bool thenHide = false);
     // Open a local file in its default app without blocking the window.
     void openLocalPath(const QString &path, std::function<void(bool)> then = {});
-    void queueDownload(const Row &row, bool pin);
+    // Show the system's "Open With..." chooser for the selected file.
+    void openWithSelected();
+    void openWithPath(const QString &path);
+    void queueDownload(const Row &row, bool pin, bool openWith = false);
     void startDownload();
     void advanceDownload(bool opened);
     void openContainingFolder(bool thenHide = false);
@@ -124,6 +127,7 @@ private:
         Row row;
         bool pin;
         bool thenHide = false;
+        bool openWith = false;
     };
     QList<PendingDownload> m_downloads;
     QVBoxLayout *m_downloadArea;
@@ -137,6 +141,7 @@ private:
     QAction *m_sortDesc;
     QList<QAction *> m_selectionActions;
     QList<Command> m_commands;
+    QAction *m_openWith = nullptr;
     QAction *m_trash = nullptr;
     // What the service says about each remote source ("kind", "read_only"), by name.
     QHash<QString, QJsonObject> m_remoteInfo;

@@ -8,8 +8,6 @@
 #include <QUrl>
 #include <functional>
 
-#include <functional>
-
 namespace Platform {
 
 // Where trawlrd listens: a socket path, or a pipe name on Windows.
@@ -59,6 +57,19 @@ bool freeUpSyncedSpace(const QString &path);
 // Windows this runs off the window's thread: the shell can wait minutes for a
 // sync client to download a file before it starts the app.
 void openLocal(QObject *ctx, const QString &path, std::function<void(bool)> done);
+
+// Whether this platform exposes a native "Open With..." chooser dialog
+// (Windows' SHOpenWithDialog).
+bool hasOpenWith();
+
+// Show the system's "Open With..." dialog for a local file, letting the user
+// pick an app (and optionally set it as the default) and launch it. Runs off
+// the UI thread on Windows; calls `done` on the window's thread (while `ctx`
+// is alive) with false only on failure (canceling the dialog reports true).
+void openWith(QObject *ctx, const QString &path, std::function<void(bool)> done);
+
+// Test hook: intercept "Open With..." invocations without showing a system dialog.
+void setOpenWithHandlerForTest(std::function<bool(const QString &)> handler);
 
 // Open the file manager's properties dialog for the items.
 void showProperties(QObject *ctx, const QStringList &paths);

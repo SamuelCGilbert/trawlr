@@ -16,10 +16,16 @@
 #include <algorithm>
 
 static std::function<bool(const QUrl &, const QString &)> g_streamTestHandler;
+static std::function<bool(const QString &)> g_openWithTestHandler;
 
 void Platform::setStreamUrlHandlerForTest(std::function<bool(const QUrl &, const QString &)> handler)
 {
     g_streamTestHandler = std::move(handler);
+}
+
+void Platform::setOpenWithHandlerForTest(std::function<bool(const QString &)> handler)
+{
+    g_openWithTestHandler = std::move(handler);
 }
 
 QString Platform::daemonSocket()
@@ -404,6 +410,18 @@ void Platform::openLocal(QObject *, const QString &path, std::function<void(bool
 {
     // Desktop portals and xdg-open start the app without waiting for it.
     const bool ok = QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    if (done)
+        done(ok);
+}
+
+bool Platform::hasOpenWith()
+{
+    return bool(g_openWithTestHandler);
+}
+
+void Platform::openWith(QObject *, const QString &path, std::function<void(bool)> done)
+{
+    const bool ok = g_openWithTestHandler ? g_openWithTestHandler(path) : false;
     if (done)
         done(ok);
 }

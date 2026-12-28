@@ -10,6 +10,7 @@
 #include <QSettings>
 #include <QUrl>
 #include <algorithm>
+#include <thread>
 
 #include <windows.h>
 #include <shellapi.h>
@@ -17,13 +18,17 @@
 #include <shlwapi.h>
 
 static std::function<bool(const QUrl &, const QString &)> g_streamTestHandler;
+static std::function<bool(const QString &)> g_openWithTestHandler;
 
 void Platform::setStreamUrlHandlerForTest(std::function<bool(const QUrl &, const QString &)> handler)
 {
     g_streamTestHandler = std::move(handler);
 }
 
-#include <thread>
+void Platform::setOpenWithHandlerForTest(std::function<bool(const QString &)> handler)
+{
+    g_openWithTestHandler = std::move(handler);
+}
 
 QString Platform::daemonSocket()
 {
@@ -150,6 +155,41 @@ void Platform::openLocal(QObject *ctx, const QString &path, std::function<void(b
         info.lpFile = file.c_str();
         info.nShow = SW_SHOWNORMAL;
         const bool ok = ShellExecuteExW(&info);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [guard = std::move(guard), done = std::move(done), ok] {
+                if (guard && done)
+                    done(ok);
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+bool Platform::hasOpenWith()
+{
+    return true;
+}
+
+void Platform::openWith(QObject *ctx, const QString &path, std::function<void(bool)> done)
+{
+    if (g_openWithTestHandler) {
+        const bool ok = g_openWithTestHandler(path);
+        if (done)
+            done(ok);
+        return;
+    }
+    QPointer<QObject> guard(ctx);
+    std::thread([guard = std::move(guard), file = QDir::toNativeSeparators(path).toStdWString(), done = std::move(done)]() mutable {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        OPENASINFO info = {};
+        info.pcszFile = file.c_str();
+        info.pcszClass = nullptr;
+        info.oaifInFlags = static_cast<OPEN_AS_INFO_FLAGS>(
+            OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC);
+        const HRESULT hr = SHOpenWithDialog(nullptr, &info);
+        const bool ok = SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || hr == E_ABORT;
         if (SUCCEEDED(com))
             CoUninitialize();
         QMetaObject::invokeMethod(
