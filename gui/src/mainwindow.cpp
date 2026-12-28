@@ -306,6 +306,8 @@ void MainWindow::buildMenus()
     add(file, "file.newWindow", tr("&New Window"), QKeySequence(Qt::CTRL | Qt::Key_N), [] { openNew(QString()); })->setIcon(QIcon::fromTheme("window-new"));
     file->addSeparator();
     add(file, "file.open", tr("&Open"), QKeySequence(), [this] { openSelected(); }, true)->setIcon(QIcon::fromTheme("document-open"));
+    if (Platform::hasOpenWith())
+        m_openWith = add(file, "file.openWith", tr("Open &With…"), QKeySequence(), [this] { openWithSelected(); }, true);
     add(file, "file.openAndHide", tr("Open and &Hide Window"), QKeySequence(Qt::SHIFT | Qt::Key_Return), [this] { openAndHide(); });
     add(file, "file.openFolder", tr("Open Containing &Folder"), QKeySequence(Qt::CTRL | Qt::Key_Return), [this] { openContainingFolder(); }, true)->setIcon(QIcon::fromTheme("document-open-folder"));
     add(file, "file.openTerminal", tr("Open in &Terminal"), QKeySequence(Qt::CTRL | Qt::Key_T), [this] { openInTerminal(); }, true)->setIcon(QIcon::fromTheme("utilities-terminal"));
@@ -830,6 +832,10 @@ void MainWindow::updateStatusBar()
     const qint64 total = m_store->total();
     for (QAction *a : std::as_const(m_selectionActions))
         a->setEnabled(selected > 0);
+    if (m_openWith) {
+        const QList<Row> rows = selected == 1 ? m_view->loadedSelection(1) : QList<Row>();
+        m_openWith->setEnabled(selected == 1 && (rows.isEmpty() || !rows.first().isDir));
+    }
 
     QString text;
     if (!m_refusal.isEmpty()) {
@@ -1036,13 +1042,51 @@ void MainWindow::openLocalPath(const QString &path, std::function<void(bool)> th
     });
 }
 
-void MainWindow::queueDownload(const Row &row, bool pin)
+void MainWindow::openWithSelected()
 {
-    const auto sameFile = [&row, pin](const PendingDownload &pending) {
-        return pending.pin == pin && pending.row.remote == row.remote && pending.row.remotePath == row.remotePath;
-    };
-    if (std::none_of(m_downloads.cbegin(), m_downloads.cend(), sameFile))
-        m_downloads.append({row, pin});
+    if (!Platform::hasOpenWith())
+        return;
+    withSelection(2, [this](const QList<Row> &rows) {
+        if (rows.size() != 1 || rows.first().isDir)
+            return;
+        const Row &r = rows.first();
+        QString path = RemoteCache::offlinePathFor(r);
+        if (path.isEmpty())
+            path = r.openablePath();
+        if (path.isEmpty() && r.isRemote())
+            path = RemoteCache::lookup(r);
+        if (!path.isEmpty()) {
+            openWithPath(path);
+            return;
+        }
+        if (r.isRemote()) {
+            const bool idle = m_downloads.isEmpty();
+            queueDownload(r, false, true);
+            if (idle && !m_downloads.isEmpty())
+                startDownload();
+        }
+    });
+}
+
+void MainWindow::openWithPath(const QString &path)
+{
+    Platform::allowForeground();
+    Platform::openWith(this, path, [this, path](bool ok) {
+        if (!ok)
+            statusBar()->showMessage(tr("Could not open %1").arg(QDir::toNativeSeparators(path)), 8000);
+    });
+}
+
+void MainWindow::queueDownload(const Row &row, bool pin, bool openWith)
+{
+    for (PendingDownload &pending : m_downloads) {
+        if (pending.pin == pin && pending.row.remote == row.remote && pending.row.remotePath == row.remotePath) {
+            if (!pin)
+                pending.openWith = openWith;
+            return;
+        }
+    }
+    m_downloads.append({row, pin, false, openWith});
 }
 
 void MainWindow::startDownload()
@@ -1126,7 +1170,12 @@ void MainWindow::startDownload()
         RemoteCache::trim(OptionsDialog::remoteCacheLimit(), path);
         // Hide after opening only if this was the last download waiting.
         const bool hide = m_downloads.first().thenHide && m_downloads.size() == 1;
+        const bool openWith = m_downloads.first().openWith;
         advanceDownload(false);
+        if (openWith) {
+            openWithPath(path);
+            return;
+        }
         openLocalPath(path, [this, hide](bool ok) {
             if (ok && hide)
                 dismissAfterOpening();
@@ -1511,13 +1560,14 @@ void MainWindow::startDrag()
 void MainWindow::showContextMenu(const QPoint &globalPos)
 {
     const QList<QStringList> groups = {
-        {"file.open", "file.openFolder", "file.openTerminal", "file.runTerminal"},
+        {"file.open", "file.openWith", "file.openFolder", "file.openTerminal", "file.runTerminal"},
         {"file.copy", "file.copyPath", "file.copyName"},
         {"file.rename", "file.trash", "file.properties"},
     };
     QMenu menu(this);
     const auto selection = m_view->loadedSelection(10000);
     const Row item = selection.value(0);
+    const bool singleFile = m_view->selection().count() == 1 && !selection.isEmpty() && !item.isDir;
     const bool remoteOnly = item.isRemote() && m_view->selection().count() == 1 && item.onDiskPath().isEmpty();
     bool canPin = false, canFree = false;
     int looked = 0;
@@ -1539,6 +1589,8 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
         if (!menu.isEmpty())
             menu.addSeparator();
         for (const QString &id : group) {
+            if (id == "file.openWith" && !singleFile)
+                continue;
             if (remoteOnly && (id == "file.rename" || (id == "file.properties" && !RemoteCache::isPinned(item))
                                || id == "file.openTerminal" || id == "file.runTerminal"))
                 continue;

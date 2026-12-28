@@ -1682,6 +1682,76 @@ private slots:
         QCOMPARE(server.streams.size(), 2);
     }
 
+    void remoteOpenWithMenuAndFlow()
+    {
+        RemoteServer server;
+        server.advertiseStream = true;
+        auto localRow = server.row;
+        write("mount/local.mp4", 8);
+        const QString mountedPath = QDir::toNativeSeparators(tree() + "/mount/local.mp4");
+        localRow["n"] = "local.mp4";
+        localRow["rpath"] = "Videos/local.mp4";
+        localRow["local"] = mountedPath;
+        server.extraRows.append(localRow);
+        server.extraRows.append(QJsonObject{{"remote", "Nextcloud"}, {"rpath", "Videos"}, {"n", "Videos"}, {"d", true}});
+        QVERIFY(server.start());
+
+        QStringList openedWith;
+        bool shouldSucceed = true;
+        Platform::setOpenWithHandlerForTest([&](const QString &path) {
+            openedWith << QDir::toNativeSeparators(path);
+            return shouldSucceed;
+        });
+        struct Guard {
+            ~Guard() { Platform::setOpenWithHandlerForTest({}); }
+        } resetHandler;
+
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(2));
+
+        const QString openWithLabel = QStringLiteral("Open With…");
+
+        // Folder: no "Open With…" in context menu.
+        view->selectOnly(2);
+        QVERIFY(!contextActions(view).contains(openWithLabel));
+
+        // Multi-selection: no "Open With…" in context menu.
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(view->selection().count(), 2);
+        QVERIFY(!contextActions(view).contains(openWithLabel));
+
+        // Single remote file with a local/mounted copy: appears right below Open
+        // and invokes Open With directly without downloading or streaming.
+        view->selectOnly(1);
+        const QStringList mountedActions = contextActions(view, openWithLabel);
+        QVERIFY(mountedActions.contains(openWithLabel));
+        QCOMPARE(mountedActions.indexOf(openWithLabel), mountedActions.indexOf(QStringLiteral("Open")) + 1);
+        QTRY_COMPARE(openedWith.size(), 1);
+        QCOMPARE(openedWith.first(), mountedPath);
+        QVERIFY(server.downloads.isEmpty());
+        QVERIFY(server.streams.isEmpty());
+
+        // Single uncached remote-only file: downloads to cache, then invokes Open With.
+        view->selectOnly(0);
+        const QStringList remoteActions = contextActions(view, openWithLabel);
+        QVERIFY(remoteActions.contains(openWithLabel));
+        const QString expectedCached = QDir::toNativeSeparators(m_dir.filePath("cache/Nextcloud/Videos/clip.mp4"));
+        QTRY_COMPARE(openedWith.size(), 2);
+        QCOMPARE(openedWith.last(), expectedCached);
+        QCOMPARE(server.downloads.size(), 1);
+        QVERIFY(server.streams.isEmpty());
+
+        // Failure reports an error in the status bar.
+        shouldSucceed = false;
+        contextActions(view, openWithLabel);
+        QTRY_COMPARE(openedWith.size(), 3);
+        QTRY_VERIFY(win.statusBar()->currentMessage().contains(QStringLiteral("Could not open")));
+    }
+
     void cleanupTestCase()
     {
         delete m_win;
