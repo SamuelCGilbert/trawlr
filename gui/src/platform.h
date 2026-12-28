@@ -6,6 +6,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 namespace Platform {
 
 // Where trawlrd listens: a socket path, or a pipe name on Windows.
@@ -20,6 +22,33 @@ QString startServiceHint();
 // Show the items selected in their folders in the file manager. Opens
 // `fallbackDir` if the file manager cannot be asked.
 void showInFileManager(QObject *ctx, const QStringList &paths, const QString &fallbackDir);
+
+// Windows cloud-file attributes that mean the data is not on this device
+// yet: reading or opening the file makes the sync client (Nextcloud, OneDrive)
+// download it first, and the shell waits for the whole file.
+constexpr quint32 kAttrOffline = 0x1000;             // FILE_ATTRIBUTE_OFFLINE
+constexpr quint32 kAttrRecallOnOpen = 0x40000;       // FILE_ATTRIBUTE_RECALL_ON_OPEN
+constexpr quint32 kAttrRecallOnDataAccess = 0x400000; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+constexpr bool attributesMeanNotOnDevice(quint32 attributes)
+{
+    return attributes != 0xFFFFFFFFu // INVALID_FILE_ATTRIBUTES
+        && (attributes & (kAttrOffline | kAttrRecallOnOpen | kAttrRecallOnDataAccess)) != 0;
+}
+
+// macOS File Provider: a "dataless" file whose contents are still in the cloud.
+constexpr quint32 kFlagDataless = 0x40000000; // SF_DATALESS
+constexpr bool flagsMeanDataless(quint32 flags) { return (flags & kFlagDataless) != 0; }
+
+// Whether `path` is a cloud placeholder whose contents a sync client has not
+// downloaded yet (Windows cloud files, macOS File Provider). Only reads the
+// file's attributes, which never downloads anything. Always false on Linux.
+bool isCloudPlaceholder(const QString &path);
+
+// Open a local file or folder in its default app, then call `done` (on the
+// window's thread, only while `ctx` is alive) with whether that worked. On
+// Windows this runs off the window's thread: the shell can wait minutes for a
+// sync client to download a file before it starts the app.
+void openLocal(QObject *ctx, const QString &path, std::function<void(bool)> done);
 
 // Open the file manager's properties dialog for the items.
 void showProperties(QObject *ctx, const QStringList &paths);

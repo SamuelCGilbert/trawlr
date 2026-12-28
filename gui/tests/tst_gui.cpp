@@ -1002,6 +1002,28 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(status(), QStringLiteral("9 items"), 15000);
     }
 
+    // Windows cloud files (Nextcloud/OneDrive virtual files) and macOS File
+    // Provider: what counts as "contents not on this device yet".
+    void remotePlaceholderAttributes()
+    {
+        // Seen on a Nextcloud virtual-files folder: a cloud-only file, and a
+        // folder whose contents are not listed yet.
+        QVERIFY(Platform::attributesMeanNotOnDevice(0x401620));
+        QVERIFY(Platform::attributesMeanNotOnDevice(0x501010));
+        QVERIFY(Platform::attributesMeanNotOnDevice(0x40000)); // RECALL_ON_OPEN
+        QVERIFY(Platform::attributesMeanNotOnDevice(0x1000));  // OFFLINE
+        // Pinned or downloaded placeholders, and ordinary files, open locally.
+        QVERIFY(!Platform::attributesMeanNotOnDevice(0x620));
+        QVERIFY(!Platform::attributesMeanNotOnDevice(0x80620)); // + PINNED
+        QVERIFY(!Platform::attributesMeanNotOnDevice(0x20));
+        QVERIFY(!Platform::attributesMeanNotOnDevice(0x10));
+        QVERIFY(!Platform::attributesMeanNotOnDevice(0xFFFFFFFFu)); // INVALID_FILE_ATTRIBUTES
+        QVERIFY(Platform::flagsMeanDataless(0x40000000));
+        QVERIFY(!Platform::flagsMeanDataless(0x8000)); // UF_COMPRESSED etc.
+        write("plain.bin", 4);
+        QVERIFY(!Platform::isCloudPlaceholder(tree() + "/plain.bin"));
+    }
+
     void remoteLocalCopy()
     {
         RemoteServer server;
@@ -1019,6 +1041,7 @@ private slots:
         QCOMPARE(row.remote, "Nextcloud");
         QCOMPARE(row.remotePath, "Videos/clip.mp4");
         QCOMPARE(row.localPath, local);
+        QCOMPARE(row.openablePath(), local); // an ordinary file, not a cloud placeholder
         QCOMPARE(row.webUrl, server.row["web"].toString());
         QCOMPARE(row.path(), QDir::toNativeSeparators("Nextcloud:/Videos/clip.mp4"));
         view->selectOnly(0);

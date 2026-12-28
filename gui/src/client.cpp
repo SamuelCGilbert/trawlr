@@ -12,6 +12,15 @@ QString Row::onDiskPath() const
     return !localPath.isEmpty() && QFileInfo::exists(localPath) ? localPath : QString();
 }
 
+QString Row::openablePath() const
+{
+    const QString path = onDiskPath();
+    // Folders are fine: listing a folder placeholder fetches only names.
+    if (!isRemote() || isDir || path.isEmpty() || !Platform::isCloudPlaceholder(path))
+        return path;
+    return {};
+}
+
 Client::Client(QObject *parent) : QObject(parent)
 {
     connect(&m_socket, &QLocalSocket::readyRead, this, &Client::onReadyRead);

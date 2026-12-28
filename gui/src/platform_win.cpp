@@ -4,12 +4,15 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QMap>
+#include <QPointer>
 #include <QSettings>
 #include <QUrl>
 
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+
+#include <thread>
 
 QString Platform::daemonSocket()
 {
@@ -56,6 +59,40 @@ void Platform::showInFileManager(QObject *, const QStringList &paths, const QStr
     }
     if (!shown && !fallbackDir.isEmpty())
         QDesktopServices::openUrl(QUrl::fromLocalFile(fallbackDir));
+}
+
+bool Platform::isCloudPlaceholder(const QString &path)
+{
+    // GetFileAttributesW reads the directory entry only; it does not recall
+    // (hydrate) the file the way opening it does.
+    const DWORD attributes = GetFileAttributesW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16()));
+    return attributesMeanNotOnDevice(attributes);
+}
+
+void Platform::openLocal(QObject *ctx, const QString &path, std::function<void(bool)> done)
+{
+    QPointer<QObject> guard(ctx);
+    std::thread([guard = std::move(guard), file = QDir::toNativeSeparators(path).toStdWString(), done = std::move(done)]() mutable {
+        // The shell wants COM on the thread that asks it to open things.
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        SHELLEXECUTEINFOW info = {};
+        info.cbSize = sizeof info;
+        // Finish here rather than hand over to a thread of the shell's that
+        // this one's exit could cut short.
+        info.fMask = SEE_MASK_NOASYNC;
+        info.lpFile = file.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        const bool ok = ShellExecuteExW(&info);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [guard = std::move(guard), done = std::move(done), ok] {
+                if (guard && done)
+                    done(ok);
+            },
+            Qt::QueuedConnection);
+    }).detach();
 }
 
 void Platform::showProperties(QObject *, const QStringList &paths)

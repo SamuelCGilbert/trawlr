@@ -345,7 +345,10 @@ When you open a remote result in Trawlr:
   the local copy (and **Options → General** shows total offline usage with a bulk clear button).
 - Else if `local_path` is set and the file exists there (for example via a partial sync, an
   `rclone mount` with `--vfs-cache-mode full` for instant Range-streaming of large videos, or
-  Windows virtual files), Trawlr opens that local path directly.
+  Windows virtual files), Trawlr opens that local path directly. A file there that is still a
+  cloud-only placeholder (Windows cloud files such as Nextcloud or OneDrive virtual files, or a
+  macOS File Provider "dataless" file) counts as not on disk, so Trawlr downloads it itself with
+  its progress bar instead of waiting for the sync client to fetch the whole file.
 - Otherwise, `trawlr-gui` downloads the file on demand through `trawlrd` into its local cache (with
   a configurable cache cap under **Options → General**) and opens it in your default desktop app.
 - On the command line, `trawlr --fetch Nextcloud:/path/to/file -o file` downloads a remote file.
