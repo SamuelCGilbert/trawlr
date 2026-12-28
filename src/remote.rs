@@ -141,9 +141,11 @@ pub struct RemoteManager {
     wake_lock: Mutex<WakeState>,
     wake_cv: Condvar,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    download_agent: ureq::Agent,
+    stream_server: Mutex<Option<Arc<crate::stream::StreamServer>>>,
 }
 
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
         #[allow(deprecated)]
@@ -160,6 +162,10 @@ fn build_agent(for_download: bool) -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .tls_config(tls)
         .allow_non_standard_methods(true)
+        .no_delay(true)
+        .input_buffer_size(if for_download { 256 * 1024 } else { 64 * 1024 })
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_recv_body(if for_download { None } else { Some(Duration::from_secs(120)) })
@@ -189,6 +195,8 @@ impl RemoteManager {
             wake_lock: Mutex::new(WakeState { stop: false, poll_now: false, force_full: false }),
             wake_cv: Condvar::new(),
             worker: Mutex::new(None),
+            download_agent: build_agent(true),
+            stream_server: Mutex::new(None),
         })
     }
 
@@ -353,6 +361,9 @@ impl RemoteManager {
         if let Some(h) = self.worker.lock().unwrap().take() {
             let _ = h.join();
         }
+        if let Some(srv) = self.stream_server.lock().unwrap().take() {
+            srv.stop();
+        }
     }
 
     fn poll_loop(&self, deliver: impl Fn(SyncBatch) -> bool) {
@@ -495,8 +506,7 @@ impl RemoteManager {
         let password = remote.read_password()?;
         let auth = basic_auth_header(&remote.username, password.as_deref());
         let url = format!("{}{}", remote.dav_url, percent_encode_path(&clean));
-        let agent = build_agent(true);
-        let mut req = agent.get(&url);
+        let mut req = self.download_agent.get(&url);
         if let Some(a) = &auth {
             req = req.header("Authorization", a);
         }
@@ -516,6 +526,34 @@ impl RemoteManager {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_http_date);
         Ok(DownloadStream { size, mtime, reader: Box::new(resp.into_body().into_reader()) })
+    }
+
+    /// Mint (or reuse) a local HTTP/1.1 Range streaming URL for `rel_path`
+    /// inside `remote_name`, starting speculative head + tail prefetch immediately.
+    pub fn open_stream(
+        &self,
+        remote_name: &str,
+        rel_path: &str,
+        size_hint: Option<u64>,
+        mtime_hint: Option<u32>,
+    ) -> Result<crate::stream::StreamInfo, String> {
+        let idx = *self.by_name.get(remote_name).ok_or_else(|| format!("unknown remote {remote_name:?}"))?;
+        let mut remote = self.remotes[idx].clone();
+        if let Some(p) = &self.runtime.read()[idx].resolved_dav_path {
+            apply_dav_path(&mut remote, p);
+        }
+        let clean = validate_rel_path(rel_path)?;
+        let srv = {
+            let mut guard = self.stream_server.lock().unwrap();
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else {
+                let created = crate::stream::StreamServer::start(self.settings.system)?;
+                *guard = Some(created.clone());
+                created
+            }
+        };
+        srv.register(&remote, &clean, size_hint, mtime_hint)
     }
 }
 
@@ -567,6 +605,17 @@ pub fn local_path_for(remote: &ResolvedRemote, rel_path: &str) -> Option<String>
 }
 
 // ---- applying a sync batch to Index -----------------------------------
+
+/// Look up `(size, mtime)` for a remote file already present in `idx`,
+/// avoiding an upstream `HEAD` round-trip when starting a stream.
+pub fn lookup_remote_meta(idx: &Index, root_name: &[u8], rel_path: &str) -> Option<(u64, u32)> {
+    let root_id = find_remote_root(idx, root_name)?;
+    let id = resolve_under_root(idx, root_id, rel_path)?;
+    if idx.is_dead(id) || idx.is_dir(id) {
+        return None;
+    }
+    Some((idx.file_size(id), idx.mtime(id)))
+}
 
 fn find_remote_root(idx: &Index, root_name: &[u8]) -> Option<u32> {
     idx.roots().iter().copied().find(|&r| !idx.is_dead(r) && idx.is_remote(r) && idx.orig_name(r) == root_name)
@@ -942,7 +991,7 @@ fn send_propfind(agent: &ureq::Agent, url: &str, auth: Option<&str>, depth: &str
     resp.into_body().read_to_string().map_err(|e| format!("reading WebDAV response: {e}"))
 }
 
-fn format_transport_error(e: ureq::Error, system: bool) -> String {
+pub(crate) fn format_transport_error(e: ureq::Error, system: bool) -> String {
     let msg = e.to_string();
     #[cfg(target_os = "linux")]
     if system && (msg.contains("unreachable") || msg.contains("Permission denied") || msg.contains("Address family") || msg.contains("failed to lookup")) {
@@ -1247,7 +1296,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn basic_auth_header(username: &str, password: Option<&str>) -> Option<String> {
+pub(crate) fn basic_auth_header(username: &str, password: Option<&str>) -> Option<String> {
     if username.is_empty() && password.is_none() {
         return None;
     }

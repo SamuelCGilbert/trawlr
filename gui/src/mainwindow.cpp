@@ -911,6 +911,25 @@ static bool openWeb(const Row &row)
     return (url.scheme() == "https" || url.scheme() == "http") && !url.host().isEmpty() && QDesktopServices::openUrl(url);
 }
 
+static bool isStreamableMedia(const QString &name)
+{
+    const QString ext = QFileInfo(name).suffix().toLower();
+    if (ext.isEmpty())
+        return false;
+    static const QSet<QString> kMedia = {
+        QStringLiteral("mp4"),  QStringLiteral("m4v"),  QStringLiteral("mp4v"), QStringLiteral("mkv"),
+        QStringLiteral("webm"), QStringLiteral("mov"),  QStringLiteral("qt"),   QStringLiteral("avi"),
+        QStringLiteral("wmv"),  QStringLiteral("flv"),  QStringLiteral("ts"),   QStringLiteral("m2ts"),
+        QStringLiteral("mts"),  QStringLiteral("mpg"),  QStringLiteral("mpeg"), QStringLiteral("m2v"),
+        QStringLiteral("ogv"),  QStringLiteral("ogm"),  QStringLiteral("3gp"),  QStringLiteral("3g2"),
+        QStringLiteral("divx"), QStringLiteral("asf"),  QStringLiteral("vob"),  QStringLiteral("f4v"),
+        QStringLiteral("mp3"),  QStringLiteral("m4a"),  QStringLiteral("aac"),  QStringLiteral("flac"),
+        QStringLiteral("fla"),  QStringLiteral("ogg"),  QStringLiteral("opus"), QStringLiteral("wav"),
+        QStringLiteral("wma"),  QStringLiteral("mka"),
+    };
+    return kMedia.contains(ext);
+}
+
 void MainWindow::openSelected(bool thenHide)
 {
     withSelection(50, [this, thenHide](const QList<Row> &rows) {
@@ -920,9 +939,16 @@ void MainWindow::openSelected(bool thenHide)
         const auto before = m_downloads.size();
         bool opened = false;
         QStringList local;
+        QList<Row> toStream;
         for (const Row &r : rows) {
             QString path = RemoteCache::offlinePathFor(r);
-            if (path.isEmpty())
+            // For remote video/audio, prefer Trawlr's local HTTP Range streaming
+            // proxy over downloading the whole file or traversing a FUSE/network
+            // mount (rclone, WinFsp, sshfs, cloud placeholders). Only use
+            // localPath directly when it sits on a real local disk.
+            const bool canStream = path.isEmpty() && r.isRemote() && !r.isDir && isStreamableMedia(r.name)
+                && m_client->supportsStreaming() && Platform::canOpenStreamUrl(r.name);
+            if (path.isEmpty() && (!canStream || (!r.localPath.isEmpty() && !Platform::isNetworkOrFusePath(r.localPath))))
                 path = r.openablePath();
             if (path.isEmpty() && r.isDir) {
                 if (openWeb(r))
@@ -931,10 +957,14 @@ void MainWindow::openSelected(bool thenHide)
                     statusBar()->showMessage(tr("No local folder or web link is available."), 5000);
                 continue;
             }
-            if (path.isEmpty())
+            if (path.isEmpty() && r.isRemote())
                 path = RemoteCache::lookup(r);
             if (!path.isEmpty()) {
                 local << path;
+                continue;
+            }
+            if (canStream) {
+                toStream.append(r);
                 continue;
             }
             queueDownload(r, false);
@@ -947,9 +977,8 @@ void MainWindow::openSelected(bool thenHide)
         } else if (opened && thenHide) {
             dismissAfterOpening();
         }
-        // Local files open off the window's thread (see Platform::openLocal):
-        // hide once, when the first one has opened, unless a download or a
-        // web link has seen to that.
+        // Local files and streams open asynchronously: hide once when the first
+        // item opens, unless a download or web link already handled that.
         auto hide = std::make_shared<bool>(thenHide && !downloading && !opened);
         for (const QString &path : local)
             openLocalPath(path, [this, hide](bool ok) {
@@ -958,6 +987,39 @@ void MainWindow::openSelected(bool thenHide)
                     dismissAfterOpening();
                 }
             });
+        for (const Row &r : toStream) {
+            QPointer<MainWindow> guard(this);
+            m_client->requestStream(r, [guard, r, hide](const QString &url, const QString &) {
+                if (!guard)
+                    return;
+                if (!url.isEmpty() && Platform::openStreamUrl(QUrl(url), r.name)) {
+                    if (*hide) {
+                        *hide = false;
+                        guard->dismissAfterOpening();
+                    }
+                    return;
+                }
+                // Fallback: local openable copy if available, else download-to-cache.
+                const QString fallback = r.openablePath();
+                if (!fallback.isEmpty()) {
+                    guard->openLocalPath(fallback, [guard, hide](bool ok) {
+                        if (guard && ok && *hide) {
+                            *hide = false;
+                            guard->dismissAfterOpening();
+                        }
+                    });
+                    return;
+                }
+                const bool idle = guard->m_downloads.isEmpty();
+                guard->queueDownload(r, false);
+                if (*hide) {
+                    *hide = false;
+                    guard->m_downloads.last().thenHide = true;
+                }
+                if (idle && !guard->m_downloads.isEmpty())
+                    guard->startDownload();
+            });
+        }
     });
 }
 

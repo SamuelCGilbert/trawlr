@@ -22,7 +22,7 @@ macx {
     QT += svg
     SOURCES += src/globalhotkey_mac.cpp
     OBJECTIVE_SOURCES += src/windowactivation_mac.mm src/platform_mac.mm
-    LIBS += -framework AppKit -framework Carbon
+    LIBS += -framework AppKit -framework Carbon -framework UniformTypeIdentifiers
     QMAKE_INFO_PLIST = ../dist/macos/Info.plist
     ICON = ../assets/app-icon.icns
     QMAKE_MACOSX_DEPLOYMENT_TARGET = 12.0
@@ -30,7 +30,7 @@ macx {
     # Draws the SVG window and tray icon (Linux has the icon theme for that).
     QT += svg
     SOURCES += src/globalhotkey_win.cpp src/windowactivation_win.cpp src/platform_win.cpp
-    LIBS += -luser32 -lshell32 -lole32 -ladvapi32
+    LIBS += -luser32 -lshell32 -lole32 -ladvapi32 -lshlwapi
     RC_ICONS = ../assets/app-icon.ico
     QMAKE_TARGET_PRODUCT = Trawlr
     QMAKE_TARGET_DESCRIPTION = Trawlr

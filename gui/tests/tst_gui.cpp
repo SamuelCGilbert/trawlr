@@ -57,6 +57,10 @@ public:
                     {"n", "clip.mp4"}, {"s", payload.size()}, {"m", 1735234020}, {"web", "https://example.org/files?dir=/Videos&scrollto=clip.mp4"}};
     QJsonArray extraRows;
     QList<QJsonObject> downloads;
+    QList<QJsonObject> streams;
+    bool advertiseStream = false;
+    QString streamUrl = QStringLiteral("http://127.0.0.1:43210/abcdef0123456789/clip.mp4");
+    bool streamFails = false;
     std::function<void(QLocalSocket *)> reply = [this](QLocalSocket *socket) {
         // A single write deliberately coalesces the header with binary content.
         socket->write("{\"ok\":true,\"size\":8,\"mtime\":1735234020}\n" + payload);
@@ -77,10 +81,20 @@ public:
                         reply(socket);
                         return;
                     }
+                    if (op["op"] == "stream") {
+                        streams.append(op);
+                        const QJsonObject res = streamFails
+                            ? QJsonObject{{"ok", false}, {"qid", op["qid"]}, {"error", "stream unavailable"}}
+                            : QJsonObject{{"ok", true}, {"qid", op["qid"]}, {"url", streamUrl}, {"size", payload.size()}, {"mtime", 1735234020}};
+                        socket->write(QJsonDocument(res).toJson(QJsonDocument::Compact) + '\n');
+                        continue;
+                    }
                     if (op["op"] == "query") {
                         QJsonArray rows = extraRows;
                         rows.prepend(row);
-                        const QJsonObject result{{"qid", op["qid"]}, {"total", rows.size()}, {"state", "ready"}, {"rows", rows}};
+                        QJsonObject result{{"qid", op["qid"]}, {"total", rows.size()}, {"state", "ready"}, {"rows", rows}};
+                        if (advertiseStream)
+                            result.insert("stream", true);
                         socket->write(QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n');
                     }
                 }
@@ -1472,6 +1486,52 @@ private slots:
         clear->click();
         QCOMPARE(RemoteCache::usage().files, 0);
         QVERIFY(!clear->isEnabled());
+    }
+
+    void remoteStreamMediaAndFallback()
+    {
+        RemoteServer server;
+        server.advertiseStream = true;
+        QVERIFY(server.start());
+        QList<QPair<QUrl, QString>> openedStreams;
+        Platform::setStreamUrlHandlerForTest([&openedStreams](const QUrl &u, const QString &name) {
+            openedStreams.append({u, name});
+            return true;
+        });
+        struct Guard {
+            ~Guard() { Platform::setStreamUrlHandlerForTest({}); }
+        } resetHandler;
+
+        // Local temp dir is NOT a network/FUSE mount.
+        QVERIFY(!Platform::isNetworkOrFusePath(m_dir.path()));
+
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        view->selectOnly(0);
+        QTest::keyClick(view, Qt::Key_Return);
+        QTRY_COMPARE(openedStreams.size(), 1);
+        QCOMPARE(openedStreams.first().first, QUrl(server.streamUrl));
+        QCOMPARE(openedStreams.first().second, QStringLiteral("clip.mp4"));
+        QCOMPARE(server.streams.size(), 1);
+        QVERIFY(server.downloads.isEmpty());
+        QCOMPARE(RemoteCache::usage().files, 0);
+
+        // If streaming fails on the daemon side, fall back cleanly to download-to-cache.
+        server.streamFails = true;
+        QTest::keyClick(view, Qt::Key_Return);
+        QTRY_COMPARE(server.catcher.urls.size(), 1);
+        QCOMPARE(server.streams.size(), 2);
+        QCOMPARE(server.downloads.size(), 1);
+        QCOMPARE(server.catcher.urls.first(), QUrl::fromLocalFile(m_dir.filePath("cache/Nextcloud/Videos/clip.mp4")));
+
+        // Once cached locally, opening uses the local cache without hitting stream again.
+        server.streamFails = false;
+        QTest::keyClick(view, Qt::Key_Return);
+        QCOMPARE(server.catcher.urls.size(), 2);
+        QCOMPARE(server.streams.size(), 2);
     }
 
     void cleanupTestCase()

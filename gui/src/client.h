@@ -3,12 +3,14 @@
 #pragma once
 #include "platform.h"
 
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QLocalSocket>
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <functional>
 
 struct Row {
     QString name;
@@ -54,12 +56,14 @@ public:
 
     void start();
     bool isConnected() const { return m_socket.state() == QLocalSocket::ConnectedState; }
+    bool supportsStreaming() const { return m_supportsStream; }
     QString socketPath() const { return m_path; }
 
     quint64 sendQuery(const QueryParams &p, qint64 offset, int limit);
     void requestRows(quint64 qid, qint64 offset, int limit);
     void requestStatus();
     void requestRescan(bool rebuild);
+    void requestStream(const Row &row, std::function<void(const QString &url, const QString &error)> done);
 
 signals:
     void connectedChanged(bool connected);
@@ -80,4 +84,6 @@ private:
     QString m_path;
     QByteArray m_buffer;
     quint64 m_nextQid = 1;
+    bool m_supportsStream = false;
+    QHash<quint64, std::function<void(const QString &, const QString &)>> m_streamCallbacks;
 };

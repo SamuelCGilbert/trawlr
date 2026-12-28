@@ -51,6 +51,7 @@ Options:
       --rescan     check the whole index against the disk
       --rebuild    throw the index away and scan from scratch
       --fetch PATH download a remote file (e.g. Nextcloud:/Videos/clip.mp4)
+      --stream PATH print a local HTTP Range stream URL for a remote file
   -o, --output F   write --fetch output to file F (default: stdout)
   -h, --help       show this help
 ";
@@ -212,6 +213,10 @@ fn run() -> Result<i32, String> {
                 action = "fetch";
                 fetch_spec = Some(args.next().ok_or("--fetch needs a remote path such as Nextcloud:/file")?);
             }
+            "--stream" => {
+                action = "stream";
+                fetch_spec = Some(args.next().ok_or("--stream needs a remote path such as Nextcloud:/file")?);
+            }
             "-o" | "--output" => fetch_out = Some(PathBuf::from(args.next().ok_or("--output needs a path")?)),
             "-h" | "--help" => {
                 print!("{HELP}");
@@ -273,6 +278,19 @@ fn run() -> Result<i32, String> {
             c.call(json!({"op": "rescan", "deep": true, "rebuild": action == "rebuild"}))?;
             println!("{}", if action == "rebuild" { "rebuilding the index from scratch" } else { "checking the index against the disk" });
             return Ok(0);
+        }
+        "stream" => {
+            let spec = fetch_spec.as_deref().unwrap_or("");
+            let Some((remote, rest)) = spec.split_once(':') else {
+                return Err(format!("invalid remote path {spec:?}: expected NAME:/path/to/file"));
+            };
+            let rel = rest.replace('\\', "/").trim_start_matches('/').to_string();
+            let reply = c.call(json!({"op": "stream", "remote": remote, "path": rel}))?;
+            if let Some(url) = reply["url"].as_str() {
+                println!("{url}");
+                return Ok(0);
+            }
+            return Err(reply["error"].as_str().unwrap_or("stream failed").to_string());
         }
         "fetch" => {
             let spec = fetch_spec.as_deref().unwrap_or("");

@@ -17,6 +17,7 @@ pub mod peer;
 pub mod query;
 pub mod remote;
 pub mod server;
+pub mod stream;
 
 #[cfg(target_os = "linux")]
 pub mod indexer;
