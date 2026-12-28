@@ -3,14 +3,25 @@
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFileInfo>
 #include <QMap>
 #include <QPointer>
+#include <QProcess>
 #include <QSettings>
 #include <QUrl>
+#include <algorithm>
 
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+
+static std::function<bool(const QUrl &, const QString &)> g_streamTestHandler;
+
+void Platform::setStreamUrlHandlerForTest(std::function<bool(const QUrl &, const QString &)> handler)
+{
+    g_streamTestHandler = std::move(handler);
+}
 
 #include <thread>
 
@@ -108,6 +119,157 @@ void Platform::showProperties(QObject *, const QStringList &paths)
         info.nShow = SW_SHOW;
         ShellExecuteExW(&info);
     }
+}
+
+namespace {
+
+bool isSlowWindowsFs(const QString &fsName)
+{
+    const QString u = fsName.toUpper();
+    return u.contains(QLatin1String("FUSE")) || u.contains(QLatin1String("WINFSP"))
+        || u.contains(QLatin1String("RCLONE")) || u.contains(QLatin1String("DOKAN"))
+        || u.contains(QLatin1String("WEBDAV")) || u.contains(QLatin1String("SSHFS"))
+        || u.contains(QLatin1String("NFS")) || u.contains(QLatin1String("SMB"))
+        || u.contains(QLatin1String("CIFS"));
+}
+
+struct WinPlayerCmd {
+    QString exe;
+    QStringList args;
+    int urlSlot = -1;
+    bool isVlc = false;
+};
+
+bool isUrlCapableWinPlayer(const QString &exeBaseLower)
+{
+    static const QStringList kPlayers = {
+        QStringLiteral("vlc.exe"),       QStringLiteral("mpv.exe"),        QStringLiteral("mpvnet.exe"),
+        QStringLiteral("mpc-hc.exe"),    QStringLiteral("mpc-hc64.exe"),   QStringLiteral("mpc-be.exe"),
+        QStringLiteral("mpc-be64.exe"),  QStringLiteral("potplayer.exe"),  QStringLiteral("potplayermini.exe"),
+        QStringLiteral("potplayermini64.exe"), QStringLiteral("smplayer.exe"), QStringLiteral("wmplayer.exe"),
+        QStringLiteral("ffplay.exe"),    QStringLiteral("haruna.exe"),
+    };
+    return kPlayers.contains(exeBaseLower);
+}
+
+WinPlayerCmd resolveWinStreamPlayer(const QString &fileName)
+{
+    const QString suffix = QFileInfo(fileName).suffix();
+    if (suffix.isEmpty())
+        return {};
+    const std::wstring ext = (QLatin1Char('.') + suffix).toStdWString();
+    DWORD len = 0;
+    if (AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_COMMAND, ext.c_str(), L"open", nullptr, &len) != S_FALSE || len == 0)
+        return {};
+    std::wstring cmdLine(len, L'\0');
+    if (FAILED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_COMMAND, ext.c_str(), L"open", cmdLine.data(), &len)))
+        return {};
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(cmdLine.c_str(), &argc);
+    if (!argv || argc <= 0) {
+        if (argv)
+            LocalFree(argv);
+        return {};
+    }
+    WinPlayerCmd out;
+    out.exe = QString::fromWCharArray(argv[0]);
+    const QString base = QFileInfo(out.exe).fileName().toLower();
+    if (!isUrlCapableWinPlayer(base)) {
+        LocalFree(argv);
+        return {};
+    }
+    out.isVlc = (base == QLatin1String("vlc.exe"));
+    for (int i = 1; i < argc; ++i) {
+        const QString tok = QString::fromWCharArray(argv[i]);
+        if (tok == QLatin1String("%1") || tok == QLatin1String("%L") || tok == QLatin1String("%*")) {
+            if (out.urlSlot < 0)
+                out.urlSlot = out.args.size();
+            out.args << QString();
+        } else {
+            out.args << tok;
+        }
+    }
+    LocalFree(argv);
+    return out;
+}
+
+} // namespace
+
+bool Platform::isNetworkOrFusePath(const QString &path)
+{
+    if (path.isEmpty())
+        return false;
+    const QString native = QDir::toNativeSeparators(QDir::cleanPath(path));
+    if (native.startsWith(QLatin1String("\\\\")))
+        return true;
+    // Cloud placeholders (Nextcloud virtual files, OneDrive Files On-Demand):
+    // attribute read only, never triggers hydration.
+    if (isCloudPlaceholder(native))
+        return true;
+    const std::wstring wpath = native.toStdWString();
+    // Check the volume backing this path (handles WinFsp/rclone, Dokan, mapped network drives).
+    wchar_t volPath[MAX_PATH] = {};
+    if (GetVolumePathNameW(wpath.c_str(), volPath, MAX_PATH)) {
+        if (GetDriveTypeW(volPath) == DRIVE_REMOTE)
+            return true;
+        wchar_t fsName[MAX_PATH] = {};
+        if (GetVolumeInformationW(volPath, nullptr, 0, nullptr, nullptr, nullptr, fsName, MAX_PATH)) {
+            if (isSlowWindowsFs(QString::fromWCharArray(fsName)))
+                return true;
+        }
+    }
+    // Check parent directories for a WinFsp/rclone mount-point reparse point
+    // (when GetVolumeInformationW cannot traverse a user-session mount).
+    QString dir = native;
+    while (dir.size() > 3) {
+        const DWORD da = GetFileAttributesW(dir.toStdWString().c_str());
+        if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            wchar_t fsName[MAX_PATH] = {};
+            const std::wstring withSlash = (dir + QLatin1Char('\\')).toStdWString();
+            if (!GetVolumeInformationW(withSlash.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName, MAX_PATH)
+                || isSlowWindowsFs(QString::fromWCharArray(fsName)))
+                return true;
+        }
+        const int sep = dir.lastIndexOf(QLatin1Char('\\'));
+        if (sep <= 2)
+            break;
+        dir.truncate(sep);
+    }
+    return false;
+}
+
+bool Platform::canOpenStreamUrl(const QString &fileName)
+{
+    if (g_streamTestHandler)
+        return true;
+    return !resolveWinStreamPlayer(fileName).exe.isEmpty();
+}
+
+bool Platform::openStreamUrl(const QUrl &url, const QString &fileName)
+{
+    if (!url.isValid() || (url.scheme() != QLatin1String("http") && url.scheme() != QLatin1String("https")))
+        return false;
+    if (g_streamTestHandler)
+        return g_streamTestHandler(url, fileName);
+    WinPlayerCmd cmd = resolveWinStreamPlayer(fileName);
+    if (cmd.exe.isEmpty())
+        return false;
+    const QString urlStr = url.toString();
+    if (cmd.urlSlot >= 0 && cmd.urlSlot < cmd.args.size())
+        cmd.args[cmd.urlSlot] = urlStr;
+    else
+        cmd.args << urlStr;
+    if (cmd.isVlc) {
+        const bool hasNetCache = std::any_of(cmd.args.cbegin(), cmd.args.cend(), [](const QString &a) {
+            return a.startsWith(QLatin1String("--network-caching"));
+        });
+        const int pos = cmd.urlSlot >= 0 ? cmd.urlSlot : cmd.args.size() - 1;
+        if (!hasNetCache) {
+            cmd.args.insert(pos, QStringLiteral("--http-reconnect"));
+            cmd.args.insert(pos, QStringLiteral("--network-caching=150"));
+        }
+    }
+    return QProcess::startDetached(cmd.exe, cmd.args);
 }
 
 void Platform::openFullDiskAccessSettings() {}

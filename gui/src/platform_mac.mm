@@ -11,8 +11,17 @@
 #include <QUrl>
 
 #import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static std::function<bool(const QUrl &, const QString &)> g_streamTestHandler;
+
+void Platform::setStreamUrlHandlerForTest(std::function<bool(const QUrl &, const QString &)> handler)
+{
+    g_streamTestHandler = std::move(handler);
+}
 
 QString Platform::daemonSocket()
 {
@@ -87,6 +96,88 @@ void Platform::openLocal(QObject *, const QString &path, std::function<void(bool
 }
 
 void Platform::allowForeground() {}
+
+namespace {
+
+QString defaultMacPlayerApp(const QString &fileName, QString *bundleIdOut = nullptr)
+{
+    const QString suffix = QFileInfo(fileName).suffix();
+    if (suffix.isEmpty())
+        return {};
+    @autoreleasepool {
+        UTType *type = [UTType typeWithFilenameExtension:suffix.toNSString()];
+        if (!type)
+            return {};
+        NSURL *appUrl = [[NSWorkspace sharedWorkspace] URLForApplicationToOpenContentType:type];
+        if (!appUrl)
+            return {};
+        NSBundle *bundle = [NSBundle bundleWithURL:appUrl];
+        const QString bid = bundle.bundleIdentifier ? QString::fromNSString(bundle.bundleIdentifier) : QString();
+        static const QStringList kStreamApps = {
+            QStringLiteral("org.videolan.vlc"),
+            QStringLiteral("com.colliderli.iina"),
+            QStringLiteral("io.mpv"),
+            QStringLiteral("com.apple.QuickTimePlayerX"),
+            QStringLiteral("com.firecore.infuse"),
+            QStringLiteral("com.eltima.elmedia6"),
+        };
+        if (!kStreamApps.contains(bid, Qt::CaseInsensitive))
+            return {};
+        if (bundleIdOut)
+            *bundleIdOut = bid;
+        return QString::fromNSString(appUrl.path);
+    }
+}
+
+} // namespace
+
+bool Platform::isNetworkOrFusePath(const QString &path)
+{
+    if (path.isEmpty())
+        return false;
+    if (isCloudPlaceholder(path))
+        return true;
+    struct statfs sfs;
+    QString check = QDir::cleanPath(path);
+    while (!check.isEmpty()) {
+        if (::statfs(QFile::encodeName(check).constData(), &sfs) == 0) {
+            const QString fs = QString::fromLatin1(sfs.f_fstypename).toLower();
+            return fs.contains(QLatin1String("fuse")) || fs.contains(QLatin1String("rclone"))
+                || fs == QLatin1String("smbfs") || fs == QLatin1String("afpfs")
+                || fs == QLatin1String("nfs") || fs == QLatin1String("webdav");
+        }
+        const int sep = check.lastIndexOf(QLatin1Char('/'));
+        if (sep <= 0)
+            break;
+        check.truncate(sep);
+    }
+    return false;
+}
+
+bool Platform::canOpenStreamUrl(const QString &fileName)
+{
+    if (g_streamTestHandler)
+        return true;
+    return !defaultMacPlayerApp(fileName).isEmpty();
+}
+
+bool Platform::openStreamUrl(const QUrl &url, const QString &fileName)
+{
+    if (!url.isValid() || (url.scheme() != QLatin1String("http") && url.scheme() != QLatin1String("https")))
+        return false;
+    if (g_streamTestHandler)
+        return g_streamTestHandler(url, fileName);
+    QString bid;
+    const QString appPath = defaultMacPlayerApp(fileName, &bid);
+    if (appPath.isEmpty())
+        return false;
+    QStringList args{QStringLiteral("-a"), appPath};
+    if (bid.compare(QLatin1String("org.videolan.vlc"), Qt::CaseInsensitive) == 0)
+        args << QStringLiteral("--args") << QStringLiteral("--network-caching=150") << QStringLiteral("--http-reconnect") << url.toString();
+    else
+        args << url.toString();
+    return QProcess::startDetached(QStringLiteral("/usr/bin/open"), args);
+}
 
 void Platform::openFullDiskAccessSettings()
 {

@@ -5,6 +5,8 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
+#include <functional>
 
 #include <functional>
 
@@ -52,6 +54,24 @@ void openLocal(QObject *ctx, const QString &path, std::function<void(bool)> done
 
 // Open the file manager's properties dialog for the items.
 void showProperties(QObject *ctx, const QStringList &paths);
+
+// Whether `path` sits on a FUSE/network mount (rclone, sshfs, davfs, WinFsp,
+// SMB/NFS) or is an unhydrated cloud placeholder, where Trawlr's built-in
+// HTTP Range streaming proxy is much faster than opening the mount path.
+bool isNetworkOrFusePath(const QString &path);
+
+// Whether the default media player for `fileName` accepts HTTP stream URLs
+// directly (so opening a remote video can stream immediately instead of
+// downloading the entire file or traversing FUSE).
+bool canOpenStreamUrl(const QString &fileName);
+
+// Launch the user's default media player for `fileName` with an HTTP stream
+// URL (`http://127.0.0.1:<port>/<token>/<filename>`), applying low-latency
+// local-proxy flags where supported (e.g. VLC `--network-caching=150`).
+bool openStreamUrl(const QUrl &url, const QString &fileName);
+
+// Test hook: intercept stream launches without spawning an external player.
+void setStreamUrlHandlerForTest(std::function<bool(const QUrl &, const QString &)> handler);
 
 // Let the program this launch is handing over to take the foreground.
 // Windows only lets the program the user is working with bring a window to

@@ -282,6 +282,7 @@ pub fn status(sh: &Shared) -> serde_json::Value {
         "memory_mb": idx.mem_bytes() >> 20,
         "events": sh.events.load(Ordering::Relaxed),
         "uptime_secs": sh.started.elapsed().as_secs(),
+        "stream": true,
         })
     };
     // What is indexed and how it is watched differs per system.
@@ -401,6 +402,7 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                             "rows": page,
                             "ms": t0.elapsed().as_secs_f64() * 1000.0,
                             "state": sh.state_name(),
+                            "stream": true,
                         })
                     }
                 }
@@ -435,7 +437,7 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                         line.push(b'\n');
                         let mut out = session.out.lock();
                         if out.write_all(&line).is_ok() {
-                            let mut buf = [0u8; 64 * 1024];
+                            let mut buf = [0u8; 256 * 1024];
                             loop {
                                 match dl.reader.read(&mut buf) {
                                     Ok(0) => break,
@@ -452,6 +454,21 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                         break;
                     }
                     Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "stream" => {
+                let rel_path = req.path.as_str().unwrap_or("");
+                let (size_hint, mtime_hint) = {
+                    let idx = sh.index.read();
+                    sh.remotes
+                        .by_name(&req.remote)
+                        .and_then(|r| remote::lookup_remote_meta(&idx, r.root_name.as_bytes(), rel_path))
+                        .map(|(s, m)| (Some(s), Some(m)))
+                        .unwrap_or((None, None))
+                };
+                match sh.remotes.open_stream(&req.remote, rel_path, size_hint, mtime_hint) {
+                    Ok(st) => json!({"ok": true, "qid": req.qid, "url": st.url, "size": st.size, "mtime": st.mtime}),
+                    Err(e) => json!({"ok": false, "qid": req.qid, "error": e}),
                 }
             }
             "rescan" => {

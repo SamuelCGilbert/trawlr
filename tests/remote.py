@@ -170,16 +170,48 @@ class MockNextcloud:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def do_GET(self):
+            def do_HEAD(self):
                 if not self._check_auth():
                     return
                 if self.path.endswith("/Videos/clip.mp4"):
                     raw = b"binary-video-stream"
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Last-Modified", "Sat, 26 Dec 2026 17:27:00 GMT")
                     self.end_headers()
-                    self.wfile.write(raw)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                if self.path.endswith("/Videos/clip.mp4"):
+                    raw = b"binary-video-stream"
+                    rng = self.headers.get("Range")
+                    if rng and rng.startswith("bytes="):
+                        spec = rng[6:].split(",")[0].strip()
+                        a, b = spec.split("-", 1)
+                        start = int(a) if a else 0
+                        end = int(b) if b else len(raw) - 1
+                        end = min(end, len(raw) - 1)
+                        part = raw[start : end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Length", str(len(part)))
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(raw)}")
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Last-Modified", "Sat, 26 Dec 2026 17:27:00 GMT")
+                        self.end_headers()
+                        self.wfile.write(part)
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Last-Modified", "Sat, 26 Dec 2026 17:27:00 GMT")
+                        self.end_headers()
+                        self.wfile.write(raw)
                 else:
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -267,6 +299,17 @@ def main():
         fetched = os.path.join(base, "fetched.mp4")
         subprocess.check_call([os.path.join(BIN, "trawlr"), "--fetch", "Nextcloud:/Videos/clip.mp4", "-o", fetched], env=env)
         check(open(fetched, "rb").read() == b"binary-video-stream", "trawlr --fetch streamed exact file bytes")
+
+        # CLI --stream mints a local HTTP Range streaming URL and serves 206 byte ranges.
+        import urllib.request
+        stream_url = subprocess.check_output([os.path.join(BIN, "trawlr"), "--stream", "Nextcloud:/Videos/clip.mp4"], env=env, text=True).strip()
+        check(stream_url.startswith("http://127.0.0.1:") and stream_url.endswith("/clip.mp4"), f"trawlr --stream returned local URL ({stream_url})")
+        req = urllib.request.Request(stream_url, headers={"Range": "bytes=7-11"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            check(resp.status == 206 and resp.read() == b"video", "local stream proxy served exact HTTP 206 range")
+        # Path traversal stream is rejected cleanly.
+        bad_st = call_sock(sock, {"op": "stream", "remote": "Nextcloud", "path": "../etc/passwd"})
+        check(bad_st is not None and bad_st.get("ok") is False, "path traversal stream rejected")
 
         # Traversal download is rejected cleanly.
         bad_dl = call_sock(sock, {"op": "download", "remote": "Nextcloud", "path": "../etc/passwd"})

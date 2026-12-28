@@ -16,11 +16,11 @@ HEADERS += ../src/client.h ../src/remotedownload.h ../src/resultstore.h ../src/r
 macx {
     SOURCES += ../src/globalhotkey_mac.cpp
     OBJECTIVE_SOURCES += ../src/windowactivation_mac.mm ../src/platform_mac.mm
-    LIBS += -framework AppKit -framework Carbon
+    LIBS += -framework AppKit -framework Carbon -framework UniformTypeIdentifiers
     CONFIG -= app_bundle
 } else:win32 {
     SOURCES += ../src/globalhotkey_win.cpp ../src/windowactivation_win.cpp ../src/platform_win.cpp
-    LIBS += -luser32 -lshell32 -lole32 -ladvapi32
+    LIBS += -luser32 -lshell32 -lole32 -ladvapi32 -lshlwapi
 } else {
     QT += dbus
     DEFINES += TRAWLR_DBUS

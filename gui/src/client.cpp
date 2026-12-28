@@ -39,6 +39,11 @@ Client::Client(QObject *parent) : QObject(parent)
         emit connectedChanged(true);
     });
     connect(&m_socket, &QLocalSocket::disconnected, this, [this] {
+        m_supportsStream = false;
+        auto pending = std::move(m_streamCallbacks);
+        m_streamCallbacks.clear();
+        for (auto it = pending.begin(); it != pending.end(); ++it)
+            it.value()(QString(), QStringLiteral("disconnected"));
         emit connectedChanged(false);
         m_retry.start();
     });
@@ -105,6 +110,19 @@ void Client::requestRescan(bool rebuild)
     send({{"op", "rescan"}, {"deep", true}, {"rebuild", rebuild}});
 }
 
+void Client::requestStream(const Row &row, std::function<void(const QString &url, const QString &error)> done)
+{
+    if (!isConnected()) {
+        if (done)
+            done(QString(), QStringLiteral("not connected"));
+        return;
+    }
+    const quint64 qid = m_nextQid++;
+    if (done)
+        m_streamCallbacks.insert(qid, std::move(done));
+    send({{"op", "stream"}, {"qid", double(qid)}, {"remote", row.remote}, {"path", row.remotePath}});
+}
+
 static QList<Row> parseRows(const QJsonArray &a)
 {
     QList<Row> rows;
@@ -139,13 +157,24 @@ void Client::onReadyRead()
         m_buffer.remove(0, nl + 1);
         if (o.contains("event")) {
             emit indexChanged();
+        } else if (o.contains("qid") && m_streamCallbacks.contains(quint64(o.value("qid").toDouble()))) {
+            const quint64 qid = quint64(o.value("qid").toDouble());
+            auto cb = m_streamCallbacks.take(qid);
+            if (o.value("ok").toBool() && !o.value("url").toString().isEmpty())
+                cb(o.value("url").toString(), QString());
+            else
+                cb(QString(), o.value("error").toString(QStringLiteral("stream failed")));
         } else if (o.contains("total") || (o.contains("qid") && o.contains("error"))) {
+            if (o.value("stream").toBool())
+                m_supportsStream = true;
             emit queryReply(quint64(o.value("qid").toDouble()), qint64(o.value("total").toDouble()), qint64(o.value("offset").toDouble()),
                             parseRows(o.value("rows").toArray()), o.value("ms").toDouble(), o.value("error").toString(), o.value("state").toString());
         } else if (o.contains("qid")) {
             emit rowsReply(quint64(o.value("qid").toDouble()), qint64(o.value("offset").toDouble()), parseRows(o.value("rows").toArray()),
                            o.value("stale").toBool());
         } else if (o.contains("files")) {
+            if (o.value("stream").toBool())
+                m_supportsStream = true;
             emit statusReply(o);
         } else if (o.value("ok").toBool(true) == false) {
             emit refused(o.value("error").toString());
