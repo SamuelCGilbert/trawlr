@@ -80,6 +80,62 @@ bool Platform::isCloudPlaceholder(const QString &path)
     return attributesMeanNotOnDevice(attributes);
 }
 
+// The Cloud Files API (cldapi.dll, Windows 10 1709 and later), looked up at
+// run time so neither the SDK's version guards nor older systems get in the way.
+using SetPinState = HRESULT(WINAPI *)(HANDLE, int, int, void *);
+using GetSyncRootInfoByPath = HRESULT(WINAPI *)(LPCWSTR, int, void *, DWORD, DWORD *);
+static HMODULE cldapi()
+{
+    static const HMODULE dll = LoadLibraryExW(L"cldapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return dll;
+}
+template <typename F> static F cloudFunction(const char *name)
+{
+    return cldapi() ? reinterpret_cast<F>(reinterpret_cast<void *>(GetProcAddress(cldapi(), name))) : nullptr;
+}
+constexpr int kPinStateUnpinned = 2; // CF_PIN_STATE_UNPINNED
+constexpr int kSetPinRecurse = 1;    // CF_SET_PIN_FLAG_RECURSE
+constexpr int kSyncRootInfoBasic = 0; // CF_SYNC_ROOT_INFO_BASIC
+
+bool Platform::canFreeUpSyncedSpace(const QString &path)
+{
+    static const auto info = cloudFunction<GetSyncRootInfoByPath>("CfGetSyncRootInfoByPath");
+    if (!info || !cloudFunction<SetPinState>("CfSetPinState"))
+        return false;
+    const auto *native = reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16());
+    const DWORD attributes = GetFileAttributesW(native);
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return false;
+    // A file whose contents are still only in the cloud has nothing to free.
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) && attributesMeanNotOnDevice(attributes))
+        return false;
+    // Only something under a registered sync root has a client to ask.
+    quint64 buffer[16] = {};
+    DWORD length = 0;
+    return SUCCEEDED(info(native, kSyncRootInfoBasic, buffer, sizeof buffer, &length));
+}
+
+bool Platform::freeUpSyncedSpace(const QString &path)
+{
+    static const auto set = cloudFunction<SetPinState>("CfSetPinState");
+    if (!set)
+        return false;
+    const auto *native = reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16());
+    const DWORD attributes = GetFileAttributesW(native);
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return false;
+    // Opening for attributes only never downloads (recalls) the contents.
+    HANDLE h = CreateFileW(native, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    // "Online-only": the sync client drops the local data and keeps the item
+    // as a placeholder. Fails on anything outside a sync root.
+    const HRESULT hr = set(h, kPinStateUnpinned, (attributes & FILE_ATTRIBUTE_DIRECTORY) ? kSetPinRecurse : 0, nullptr);
+    CloseHandle(h);
+    return SUCCEEDED(hr);
+}
+
 void Platform::openLocal(QObject *ctx, const QString &path, std::function<void(bool)> done)
 {
     QPointer<QObject> guard(ctx);

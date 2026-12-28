@@ -96,6 +96,7 @@ private:
     void copyFiles();
     void copyPaths(bool namesOnly);
     void trashSelected();
+    void deleteRemote(const QList<Row> &rows, const QStringList &localPaths);
     void renameSelected();
     void renameItem(const Row &row, const QString &newName);
     void showProperties();
@@ -137,6 +138,8 @@ private:
     QList<QAction *> m_selectionActions;
     QList<Command> m_commands;
     QAction *m_trash = nullptr;
+    // What the service says about each remote source ("kind", "read_only"), by name.
+    QHash<QString, QJsonObject> m_remoteInfo;
 
     QString m_sortKey = QStringLiteral("name");
     bool m_desc = false;

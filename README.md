@@ -332,6 +332,7 @@ password_file = "/etc/trawlrd/nextcloud.pass" # mode 0600 file holding an app pa
 local_path = "/home/alice/Nextcloud"          # optional sync or rclone mount folder
 exclude = ["Photos/Trash"]                    # optional remote-relative folders to skip
 poll_interval_seconds = 60                    # etag check interval (0 = manual rescan only)
+read_only = false                             # true stops Trawlr deleting anything on the server
 ```
 
 For Nextcloud, `trawlrd` uses Nextcloud's bubbling folder `oc:etag`: each poll sends one tiny
@@ -352,6 +353,19 @@ When you open a remote result in Trawlr:
 - Otherwise, `trawlr-gui` downloads the file on demand through `trawlrd` into its local cache (with
   a configurable cache cap under **Options → General**) and opens it in your default desktop app.
 - On the command line, `trawlr --fetch Nextcloud:/path/to/file -o file` downloads a remote file.
+
+Deleting a remote result (**Delete** key or **right-click → Delete…**) asks where to delete it:
+- **Delete from Nextcloud** deletes it on the server with WebDAV `DELETE`. Nextcloud moves it to
+  *Deleted files*, where it can be restored for a while; a plain WebDAV server may delete it for
+  good. A sync client then removes its copy on this device too, and Trawlr drops its own copies.
+- **Delete Local Copy** (offered when this device holds one) keeps the server copy and frees the
+  space here: Trawlr's cached and offline copies, and on Windows the downloaded contents of a file
+  in a Nextcloud or OneDrive virtual-files folder (the same as Explorer's *Free up space*). A
+  `local_path` that is a plain sync folder or an rclone mount mirrors deletions to the server, so
+  Trawlr never deletes there on its own; it says so instead.
+
+Anyone allowed to search can delete on the server with the account in `[[remote]]`. Set
+`read_only = true` on a remote to turn that off.
 
 If you pair `[[remote]]` with an `rclone mount` on Linux, exclude `~/.cache/rclone`,
 `~/.cache/trawlr`, and `~/.local/share/trawlr/offline` (plus any local Nextcloud sync folder) in

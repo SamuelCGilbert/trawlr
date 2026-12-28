@@ -266,6 +266,17 @@ bool RemoteCache::freeSpace(const Row &row)
     return cached;
 }
 
+bool RemoteCache::hasCopy(const Row &row)
+{
+    if (!row.isRemote())
+        return false;
+    if (row.isDir) {
+        const QString cached = storagePath(cacheRoot(), row);
+        return hasPinnedUnder(row) || (!cached.isEmpty() && QFileInfo(cached).isDir());
+    }
+    return isPinned(row) || QFileInfo(pathFor(row)).isFile();
+}
+
 bool RemoteCache::clearAllOffline()
 {
     const QString root = offlineRoot();
@@ -421,4 +432,76 @@ void RemoteDownloader::finish()
         emit RemoteCache::pinEvents()->changed();
     }
     emit finished(m_path);
+}
+
+RemoteDeleter::RemoteDeleter(QObject *parent) : QObject(parent)
+{
+    connect(&m_socket, &QLocalSocket::connected, this, [this] {
+        if (qEnvironmentVariableIsEmpty("TRAWLRD_SOCKET")) {
+            const QString why = PeerCheck::check(m_socket, PeerCheck::Want::Daemon);
+            if (!why.isEmpty())
+                return failRest(why);
+        }
+        sendNext();
+    });
+    connect(&m_socket, &QLocalSocket::readyRead, this, &RemoteDeleter::readReplies);
+    connect(&m_socket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) { failRest(m_socket.errorString()); });
+}
+
+void RemoteDeleter::start(const QList<Row> &rows)
+{
+    m_rows = rows;
+    emit progress(0, int(m_rows.size()));
+    if (m_rows.isEmpty())
+        return failRest(QString());
+    m_socket.connectToServer(Platform::daemonSocket());
+}
+
+void RemoteDeleter::sendNext()
+{
+    if (m_next >= m_rows.size())
+        return failRest(QString());
+    const Row &row = m_rows.at(m_next);
+    const QJsonObject request{{"op", "delete"}, {"qid", double(m_next + 1)}, {"remote", row.remote}, {"path", row.remotePath}};
+    const QByteArray line = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
+    if (m_socket.write(line) != line.size())
+        failRest(m_socket.errorString());
+}
+
+void RemoteDeleter::readReplies()
+{
+    while (!m_finished && m_socket.canReadLine()) {
+        const QJsonObject reply = QJsonDocument::fromJson(m_socket.readLine(64 * 1024)).object();
+        if (reply.contains("event"))
+            continue;
+        const QString error = reply.value("error").toString();
+        // Refused before the item was looked at: not allowed, too busy, or a
+        // service from before deleting on servers existed.
+        if (quint64(reply.value("qid").toDouble()) != quint64(m_next + 1)) {
+            if (error.startsWith(QLatin1String("unknown op")))
+                return failRest(tr("The Trawlr service is too old to delete on servers. Update Trawlr, then try again."));
+            return failRest(error.isEmpty() ? tr("The Trawlr service did not answer as expected.") : error);
+        }
+        const Row row = m_rows.at(m_next++);
+        if (reply.value("ok").toBool())
+            emit deleted(row);
+        else
+            m_failures << QStringLiteral("%1: %2").arg(row.name, error.isEmpty() ? tr("not deleted") : error);
+        emit progress(m_next, int(m_rows.size()));
+        sendNext();
+    }
+}
+
+void RemoteDeleter::failRest(const QString &why)
+{
+    if (m_finished)
+        return;
+    m_finished = true;
+    for (int i = m_next; i < m_rows.size(); ++i)
+        m_failures << QStringLiteral("%1: %2").arg(m_rows.at(i).name, why);
+    m_next = int(m_rows.size());
+    m_socket.disconnect(this);
+    m_socket.abort();
+    // Not from inside the socket's own signal: the receiver may delete this.
+    QMetaObject::invokeMethod(this, [this] { emit finished(m_failures); }, Qt::QueuedConnection);
 }

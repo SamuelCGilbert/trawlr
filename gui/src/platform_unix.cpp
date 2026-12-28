@@ -390,6 +390,16 @@ bool Platform::isCloudPlaceholder(const QString &)
     return false;
 }
 
+bool Platform::canFreeUpSyncedSpace(const QString &)
+{
+    return false;
+}
+
+bool Platform::freeUpSyncedSpace(const QString &)
+{
+    return false;
+}
+
 void Platform::openLocal(QObject *, const QString &path, std::function<void(bool)> done)
 {
     // Desktop portals and xdg-open start the app without waiting for it.

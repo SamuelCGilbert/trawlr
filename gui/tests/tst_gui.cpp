@@ -58,6 +58,11 @@ public:
     QJsonArray extraRows;
     QList<QJsonObject> downloads;
     QList<QJsonObject> streams;
+    QList<QJsonObject> deletes;
+    // What the next "delete" replies; empty means it worked.
+    QJsonObject deleteReply;
+    // Sent in reply to "status" when not empty.
+    QJsonArray statusRemotes;
     bool advertiseStream = false;
     QString streamUrl = QStringLiteral("http://127.0.0.1:43210/abcdef0123456789/clip.mp4");
     bool streamFails = false;
@@ -86,6 +91,17 @@ public:
                         const QJsonObject res = streamFails
                             ? QJsonObject{{"ok", false}, {"qid", op["qid"]}, {"error", "stream unavailable"}}
                             : QJsonObject{{"ok", true}, {"qid", op["qid"]}, {"url", streamUrl}, {"size", payload.size()}, {"mtime", 1735234020}};
+                        socket->write(QJsonDocument(res).toJson(QJsonDocument::Compact) + '\n');
+                        continue;
+                    }
+                    if (op["op"] == "delete") {
+                        deletes.append(op);
+                        QJsonObject res = deleteReply.isEmpty() ? QJsonObject{{"ok", true}, {"qid", op["qid"]}} : deleteReply;
+                        socket->write(QJsonDocument(res).toJson(QJsonDocument::Compact) + '\n');
+                        continue;
+                    }
+                    if (op["op"] == "status" && !statusRemotes.isEmpty()) {
+                        const QJsonObject res{{"state", "ready"}, {"files", 1}, {"remotes", statusRemotes}};
                         socket->write(QJsonDocument(res).toJson(QJsonDocument::Compact) + '\n');
                         continue;
                     }
@@ -189,6 +205,30 @@ class GuiTest : public QObject {
                 box->button(QMessageBox::Yes)->click();
                 t->deleteLater();
             }
+        });
+        t->start(10);
+    }
+    // Click the button called `button` in the next message box, after
+    // noting the texts of all its buttons in `seen`.
+    static void answerWith(const QString &button, QStringList *seen)
+    {
+        auto *t = new QTimer;
+        QObject::connect(t, &QTimer::timeout, [t, button, seen] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                return;
+            t->deleteLater();
+            seen->clear();
+            QAbstractButton *target = nullptr;
+            for (QAbstractButton *b : box->buttons()) {
+                *seen << b->text().remove('&');
+                if (b->text().remove('&') == button)
+                    target = b;
+            }
+            if (box->defaultButton())
+                *seen << "default=" + box->defaultButton()->text().remove('&');
+            *seen << box->text() + "\n" + box->informativeText();
+            (target ? target : box->escapeButton())->click();
         });
         t->start(10);
     }
@@ -1343,6 +1383,114 @@ private slots:
         QVERIFY(!RemoteCache::hasPinnedUnder(folder));
         QVERIFY(!QFileInfo::exists(m_dir.filePath("offline/Nextcloud")));
         QVERIFY(!QFileInfo::exists(m_dir.filePath("cache/Nextcloud/Videos")));
+    }
+
+    void remoteDeleteChoices()
+    {
+        RemoteServer server;
+        QVERIFY(server.start());
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        const Row row = *store->cached(0);
+        view->selectOnly(0);
+        QAction *trash = nullptr;
+        for (QAction *a : win.findChildren<QAction *>())
+            if (a->text().remove('&') == "Move to Trash")
+                trash = a;
+        QVERIFY(trash);
+        // Delete is for the list, not the search box.
+        win.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&win));
+        view->setFocus();
+        QTRY_VERIFY(view->hasFocus());
+
+        // An item only on the server: the menu offers to delete it, and
+        // Enter in the question cancels rather than deletes.
+        const auto actions = contextActions(view);
+        QVERIFY(actions.contains("Delete…"));
+        QVERIFY(!actions.contains("Move to Trash"));
+        QCOMPARE(trash->text().remove('&'), "Move to Trash");
+        QStringList seen;
+        answerWith("Cancel", &seen);
+        trash->trigger();
+        QVERIFY2(seen.contains("Delete from Nextcloud"), qPrintable(seen.join(" | ")));
+        QVERIFY(!seen.contains("Delete Local Copy"));
+        QVERIFY(seen.contains("default=Cancel"));
+        QVERIFY(seen.last().contains("Deleted files"));
+        QVERIFY(server.deletes.isEmpty());
+
+        answerWith("Delete from Nextcloud", &seen);
+        trash->trigger();
+        QTRY_COMPARE(server.deletes.size(), 1);
+        QCOMPARE(server.deletes.first(), (QJsonObject{{"op", "delete"}, {"qid", 1}, {"remote", "Nextcloud"}, {"path", "Videos/clip.mp4"}}));
+        QTRY_COMPARE(win.statusBar()->currentMessage(), "Deleted from Nextcloud.");
+
+        // With a copy kept on this device, deleting only that copy is
+        // offered first, and it leaves the server alone.
+        contextActions(view, "Always Keep on This Device");
+        QTRY_VERIFY(RemoteCache::isPinned(row));
+        answerWith("Delete Local Copy", &seen);
+        trash->trigger();
+        QVERIFY2(seen.contains("default=Delete Local Copy"), qPrintable(seen.join(" | ")));
+        QVERIFY(seen.contains("Delete from Nextcloud"));
+        QVERIFY(!RemoteCache::isPinned(row));
+        QVERIFY(RemoteCache::offlinePathFor(row).isEmpty());
+        QCOMPARE(server.deletes.size(), 1);
+
+        // Deleting on the server drops Trawlr's copy too.
+        contextActions(view, "Always Keep on This Device");
+        QTRY_VERIFY(RemoteCache::isPinned(row));
+        answerWith("Delete from Nextcloud", &seen);
+        trash->trigger();
+        QTRY_COMPARE(server.deletes.size(), 2);
+        QTRY_VERIFY(!RemoteCache::isPinned(row));
+
+        // The server's reason reaches the user; so does a service too old to delete.
+        server.deleteReply = {{"ok", false}, {"qid", 1}, {"error", "Nextcloud:/Videos/clip.mp4 is locked on the server"}};
+        QStringList warning;
+        answerWith("Delete from Nextcloud", &seen);
+        trash->trigger();
+        answerWith("OK", &warning);
+        QTRY_VERIFY(warning.size() > 0);
+        QVERIFY2(warning.last().contains("is locked on the server"), qPrintable(warning.join(" | ")));
+        server.deleteReply = {{"ok", false}, {"error", "unknown op \"delete\""}};
+        warning.clear();
+        answerWith("Delete from Nextcloud", &seen);
+        trash->trigger();
+        answerWith("OK", &warning);
+        QTRY_VERIFY(warning.size() > 0);
+        QVERIFY2(warning.last().contains("too old"), qPrintable(warning.join(" | ")));
+    }
+
+    void remoteDeleteReadOnly()
+    {
+        RemoteServer server;
+        server.statusRemotes = {QJsonObject{{"name", "Nextcloud"}, {"kind", "webdav"}, {"read_only", true}}};
+        QVERIFY(server.start());
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        view->selectOnly(0);
+        win.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&win));
+        view->setFocus();
+        QTRY_VERIFY(view->hasFocus());
+        QTest::qWait(100); // the status reply
+        QStringList seen;
+        answerWith("Delete from Nextcloud", &seen);
+        for (QAction *a : win.findChildren<QAction *>())
+            if (a->text().remove('&') == "Move to Trash")
+                a->trigger();
+        QVERIFY(!seen.isEmpty());
+        QVERIFY2(!seen.contains("Delete from Nextcloud"), qPrintable(seen.join(" | ")));
+        QVERIFY(seen.last().contains("read_only"));
+        QTest::qWait(50);
+        QVERIFY(server.deletes.isEmpty());
     }
 
     void remotePinCancelAndSettings()

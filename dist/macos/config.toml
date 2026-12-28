@@ -33,3 +33,4 @@ allowed_groups = ["admin"]
 # local_path = "/Users/alice/Nextcloud"
 # exclude = ["Photos/Trash"]
 # poll_interval_seconds = 60
+# read_only = false

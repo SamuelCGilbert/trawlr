@@ -27,6 +27,9 @@ bool isPinned(const Row &row);
 bool hasPinnedUnder(const Row &folder);
 QString offlinePathFor(const Row &row);
 bool freeSpace(const Row &row);
+// Whether Trawlr keeps a copy of `row` (or, for a folder, of something in it)
+// that freeSpace() would remove.
+bool hasCopy(const Row &row);
 Usage offlineStats();
 bool clearAllOffline();
 } // namespace RemoteCache
@@ -60,4 +63,31 @@ private:
     qint64 m_received = 0;
     qint64 m_mtime = 0;
     QElapsedTimer m_lastProgress;
+};
+
+// Deletes remote items on their servers, one after another, over a
+// connection of its own: a server can take a while, and the window's
+// connection has to stay free for searching.
+class RemoteDeleter : public QObject {
+    Q_OBJECT
+public:
+    explicit RemoteDeleter(QObject *parent = nullptr);
+    void start(const QList<Row> &rows);
+
+signals:
+    void progress(int done, int total);
+    void deleted(const Row &row);
+    // One "name: why" line for each item that was not deleted.
+    void finished(const QStringList &failures);
+
+private:
+    void sendNext();
+    void readReplies();
+    void failRest(const QString &why);
+
+    QLocalSocket m_socket;
+    QList<Row> m_rows;
+    int m_next = 0;
+    QStringList m_failures;
+    bool m_finished = false;
 };

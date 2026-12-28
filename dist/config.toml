@@ -54,3 +54,4 @@ allowed_groups = ["sudo", "wheel", "admin", "trawlr"]
 #local_path = "/home/alice/Nextcloud"          # optional sync/mount folder; opens locally when present
 #exclude = ["Photos/Trash"]                    # optional remote-relative folders to skip
 #poll_interval_seconds = 60                    # etag check interval (0 = manual rescan only)
+#read_only = false                             # true stops Trawlr deleting anything on the server

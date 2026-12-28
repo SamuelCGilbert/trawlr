@@ -136,7 +136,8 @@ struct Request {
     sort: String,
     desc: bool,
     case: bool,
-    /// `bool` for `op: "query"` (match full path), or `string` for `op: "download"` (remote-relative file path).
+    /// `bool` for `op: "query"` (match full path), or `string` for `op: "download"`,
+    /// `"stream"` and `"delete"` (remote-relative path).
     path: serde_json::Value,
     regex: bool,
     word: bool,
@@ -146,7 +147,7 @@ struct Request {
     exclude: Vec<String>,
     deep: bool,
     rebuild: bool,
-    /// Remote source name for `op: "download"`.
+    /// Remote source name for `op: "download"`, `"stream"` and `"delete"`.
     remote: String,
 }
 
@@ -454,6 +455,13 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                         break;
                     }
                     Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "delete" => {
+                let rel_path = req.path.as_str().unwrap_or("");
+                match sh.remotes.delete(&req.remote, rel_path) {
+                    Ok(()) => json!({"ok": true, "qid": req.qid}),
+                    Err(e) => json!({"ok": false, "qid": req.qid, "error": e}),
                 }
             }
             "stream" => {
