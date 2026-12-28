@@ -311,6 +311,7 @@ impl RemoteManager {
                     "folders": st.folders,
                     "last_sync": st.last_sync,
                     "poll_secs": r.poll_interval_secs,
+                    "read_only": r.read_only,
                     "error": st.error,
                 })
             })
@@ -495,13 +496,54 @@ impl RemoteManager {
         true
     }
 
-    /// Open a streaming HTTP GET for `rel_path` inside `remote_name`.
-    pub fn open_download(&self, remote_name: &str, rel_path: &str) -> Result<DownloadStream, String> {
+    /// The remote called `remote_name`, with any discovered DAV path applied.
+    fn resolved(&self, remote_name: &str) -> Result<ResolvedRemote, String> {
         let idx = *self.by_name.get(remote_name).ok_or_else(|| format!("unknown remote {remote_name:?}"))?;
         let mut remote = self.remotes[idx].clone();
         if let Some(p) = &self.runtime.read()[idx].resolved_dav_path {
             apply_dav_path(&mut remote, p);
         }
+        Ok(remote)
+    }
+
+    /// Delete the file or folder at `rel_path` on the server (WebDAV DELETE;
+    /// Nextcloud moves it to its trash bin), then check the remote for
+    /// changes so the index drops it. Something already gone counts as done.
+    pub fn delete(&self, remote_name: &str, rel_path: &str) -> Result<(), String> {
+        let remote = self.resolved(remote_name)?;
+        if remote.read_only {
+            return Err(format!("deleting is turned off for {remote_name} (read_only = true in the [[remote]] settings)"));
+        }
+        let clean = validate_rel_path(rel_path)?;
+        if clean.is_empty() {
+            return Err(format!("refusing to delete the top folder of {remote_name}"));
+        }
+        let password = remote.read_password()?;
+        let auth = basic_auth_header(&remote.username, password.as_deref());
+        let url = format!("{}{}", remote.dav_url, percent_encode_path(&clean));
+        let mut req = self.download_agent.delete(&url);
+        if let Some(a) = &auth {
+            req = req.header("Authorization", a);
+        }
+        let resp = req.call().map_err(|e| format_transport_error(e, self.settings.system))?;
+        let status = resp.status().as_u16();
+        let result = match status {
+            200..=299 | 404 => Ok(()),
+            401 => Err("the server did not accept the user name and password".to_string()),
+            403 => Err(format!("the server does not allow deleting {remote_name}:/{clean}")),
+            423 => Err(format!("{remote_name}:/{clean} is locked on the server (open or being synced elsewhere)")),
+            _ => Err(format!("HTTP {status} deleting {remote_name}:/{clean}")),
+        };
+        if result.is_ok() {
+            info!("remote {remote_name}: deleted /{clean}");
+            self.trigger_poll(false);
+        }
+        result
+    }
+
+    /// Open a streaming HTTP GET for `rel_path` inside `remote_name`.
+    pub fn open_download(&self, remote_name: &str, rel_path: &str) -> Result<DownloadStream, String> {
+        let remote = self.resolved(remote_name)?;
         let clean = validate_rel_path(rel_path)?;
         let password = remote.read_password()?;
         let auth = basic_auth_header(&remote.username, password.as_deref());
@@ -537,11 +579,7 @@ impl RemoteManager {
         size_hint: Option<u64>,
         mtime_hint: Option<u32>,
     ) -> Result<crate::stream::StreamInfo, String> {
-        let idx = *self.by_name.get(remote_name).ok_or_else(|| format!("unknown remote {remote_name:?}"))?;
-        let mut remote = self.remotes[idx].clone();
-        if let Some(p) = &self.runtime.read()[idx].resolved_dav_path {
-            apply_dav_path(&mut remote, p);
-        }
+        let remote = self.resolved(remote_name)?;
         let clean = validate_rel_path(rel_path)?;
         let srv = {
             let mut guard = self.stream_server.lock().unwrap();

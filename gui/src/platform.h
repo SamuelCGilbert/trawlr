@@ -46,6 +46,14 @@ constexpr bool flagsMeanDataless(quint32 flags) { return (flags & kFlagDataless)
 // file's attributes, which never downloads anything. Always false on Linux.
 bool isCloudPlaceholder(const QString &path);
 
+// Whether `path` is a file or folder in a sync client's folder (Nextcloud,
+// OneDrive) with contents on this device that the client can drop while
+// keeping the cloud copy, as Explorer's "Free up space" does; and asking it
+// to. Windows only: elsewhere a sync client's local copy cannot be removed
+// without deleting it on the server too.
+bool canFreeUpSyncedSpace(const QString &path);
+bool freeUpSyncedSpace(const QString &path);
+
 // Open a local file or folder in its default app, then call `done` (on the
 // window's thread, only while `ctx` is alive) with whether that worked. On
 // Windows this runs off the window's thread: the shell can wait minutes for a

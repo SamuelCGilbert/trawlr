@@ -36,3 +36,4 @@ allowed_groups = ["Administrators", "trawlr"]
 #local_path = 'C:\Users\alice\Nextcloud'         # optional sync/mount folder
 #exclude = ["Photos/Trash"]
 #poll_interval_seconds = 60
+#read_only = false

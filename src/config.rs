@@ -92,6 +92,9 @@ pub struct RemoteConfig {
     pub poll_interval_seconds: Option<u64>,
     /// Concurrent WebDAV requests during a folder walk. Default: 4 (clamped 1..=16).
     pub concurrency: Option<usize>,
+    /// Refuse to delete items on the server from the window. Default: false,
+    /// so anyone allowed to search can delete what this account can.
+    pub read_only: bool,
 }
 
 /// Validated, normalized remote configuration ready for `RemoteManager`.
@@ -110,6 +113,7 @@ pub struct ResolvedRemote {
     pub exclude: Vec<String>,
     pub poll_interval_secs: u64,
     pub concurrency: usize,
+    pub read_only: bool,
 }
 
 impl ResolvedRemote {
@@ -659,6 +663,7 @@ fn resolve_remotes(configs: &[RemoteConfig]) -> Result<Vec<ResolvedRemote>, Stri
             exclude,
             poll_interval_secs: r.poll_interval_seconds.unwrap_or(60),
             concurrency: r.concurrency.unwrap_or(4).clamp(1, 16),
+            read_only: r.read_only,
         });
     }
     Ok(out)

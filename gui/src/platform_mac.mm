@@ -87,6 +87,16 @@ bool Platform::isCloudPlaceholder(const QString &path)
     return ::stat(QFile::encodeName(path).constData(), &st) == 0 && flagsMeanDataless(st.st_flags);
 }
 
+bool Platform::canFreeUpSyncedSpace(const QString &)
+{
+    return false;
+}
+
+bool Platform::freeUpSyncedSpace(const QString &)
+{
+    return false;
+}
+
 void Platform::openLocal(QObject *, const QString &path, std::function<void(bool)> done)
 {
     // Launch Services starts the app without waiting for it.

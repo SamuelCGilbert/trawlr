@@ -66,6 +66,7 @@ class MockNextcloud:
         self.docs_etag = "doc-1"
         self.docs_extra = False
         self.propfind_paths = []
+        self.deleted = []
         self.expected_auth = "Basic " + base64.b64encode(b"Alice Smith:app-pass-123").decode()
 
         outer = self
@@ -169,6 +170,24 @@ class MockNextcloud:
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def do_DELETE(self):
+                if not self._check_auth():
+                    return
+                base = "/remote.php/dav/files/Alice%20Smith"
+                code = 404
+                with outer.lock:
+                    outer.deleted.append(self.path)
+                    if self.path == f"{base}/Docs/budget.pdf" and outer.docs_extra:
+                        outer.docs_extra = False
+                        outer.root_etag += "-d"
+                        outer.docs_etag += "-d"
+                        code = 204
+                    elif self.path == f"{base}/Docs/locked.txt":
+                        code = 423
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def do_HEAD(self):
                 if not self._check_auth():
@@ -347,6 +366,31 @@ def main():
         check(any(p.endswith("/Docs/") for p in walked) and not any(p.endswith("/Videos/") for p in walked), f"incremental rescan skipped unchanged Videos/ ({walked})")
         q2 = call_sock(sock, {"op": "query", "qid": 2, "q": "budget.pdf", "limit": 5})
         check(q2 and q2.get("total") == 1, "new remote file budget.pdf searchable")
+
+        # Deleting on the server: DELETE goes to the right URL, the daemon
+        # re-checks the remote at once, and the file leaves the index.
+        dl = call_sock(sock, {"op": "delete", "qid": 7, "remote": "Nextcloud", "path": "Docs/budget.pdf"})
+        check(dl == {"ok": True, "qid": 7}, f"delete budget.pdf on the server ({dl})")
+        with srv.lock:
+            check(srv.deleted[-1:] == ["/remote.php/dav/files/Alice%20Smith/Docs/budget.pdf"], f"DELETE sent to the file's URL ({srv.deleted})")
+        gone = False
+        for _ in range(50):
+            q3 = call_sock(sock, {"op": "query", "qid": 3, "q": "budget.pdf", "limit": 5})
+            if q3 and q3.get("total") == 0:
+                gone = True
+                break
+            time.sleep(0.1)
+        check(gone, "deleted remote file left the index without waiting for a poll")
+        again = call_sock(sock, {"op": "delete", "qid": 8, "remote": "Nextcloud", "path": "Docs/budget.pdf"})
+        check(again and again.get("ok") is True, "deleting something already gone counts as done")
+        locked = call_sock(sock, {"op": "delete", "qid": 9, "remote": "Nextcloud", "path": "Docs/locked.txt"})
+        check(locked and locked.get("ok") is False and "locked" in locked.get("error", ""), f"a locked file reports why ({locked})")
+        for bad_path in ["", "../etc/passwd", "/Docs"]:
+            r = call_sock(sock, {"op": "delete", "remote": "Nextcloud", "path": bad_path})
+            check(r and r.get("ok") is False, f"delete refuses path {bad_path!r}")
+        with srv.lock:
+            n = len(srv.deleted)
+        check(n == 3, f"refused paths never reached the server ({n} DELETEs)")
     finally:
         d.terminate()
         try:

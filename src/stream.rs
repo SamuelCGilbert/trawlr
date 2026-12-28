@@ -1360,6 +1360,7 @@ mod tests {
             exclude: vec![],
             poll_interval_secs: 0,
             concurrency: 4,
+            read_only: false,
         };
 
         let srv = StreamServer::start(false).unwrap();

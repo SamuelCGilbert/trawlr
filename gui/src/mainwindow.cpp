@@ -239,6 +239,9 @@ MainWindow::MainWindow(const QString &initialSearch, QWidget *parent) : QMainWin
     connect(&m_statusTimer, &QTimer::timeout, m_client, &Client::requestStatus);
     connect(m_client, &Client::statusReply, this, [this](const QJsonObject &st) {
         m_indexState = st.value("state").toString();
+        m_remoteInfo.clear();
+        for (const QJsonValue &v : st.value("remotes").toArray())
+            m_remoteInfo.insert(v.toObject().value("name").toString(), v.toObject());
         m_scanned = qint64(st.value("scanned").toDouble());
         // macOS keeps some folders from trawlrd until it has Full Disk Access.
         const bool private_ = st.value("needs_full_disk_access").toBool();
@@ -1301,6 +1304,46 @@ void MainWindow::copyPaths(bool namesOnly)
     });
 }
 
+// Whether this device holds a copy of a remote item that can go while the
+// server keeps it: Trawlr's own downloads, or a sync client's local data.
+// Checking a sync folder or mount can take a network round trip per item,
+// so only the first few items of a large selection are looked at there.
+static bool hasLocalCopy(const Row &row, bool checkSynced = true)
+{
+    if (RemoteCache::hasCopy(row))
+        return true;
+#ifdef Q_OS_WIN
+    if (checkSynced) {
+        const QString path = row.onDiskPath();
+        return !path.isEmpty() && Platform::canFreeUpSyncedSpace(path);
+    }
+#else
+    Q_UNUSED(checkSynced)
+#endif
+    return false;
+}
+constexpr int kSyncedChecks = 100;
+
+static bool freeLocalCopy(const Row &row)
+{
+    bool ok = RemoteCache::freeSpace(row);
+    const QString path = row.onDiskPath();
+    if (!path.isEmpty() && Platform::canFreeUpSyncedSpace(path))
+        ok &= Platform::freeUpSyncedSpace(path);
+    return ok;
+}
+
+static void moveToTrash(QWidget *parent, const QStringList &paths)
+{
+    QStringList failed;
+    for (const QString &path : paths)
+        if (!QFile::moveToTrash(path))
+            failed << path;
+    if (!failed.isEmpty())
+        QMessageBox::warning(parent, MainWindow::tr("Move to Trash"),
+                             MainWindow::tr("%1 of %2 items could not be moved to the trash, for example:\n%3").arg(failed.size()).arg(paths.size()).arg(failed.first()));
+}
+
 void MainWindow::trashSelected()
 {
     // A bare key such as Delete is an editing key in the search box; with a
@@ -1309,20 +1352,116 @@ void MainWindow::trashSelected()
     if (m_search->hasFocus() && !k.isEmpty() && k[0].keyboardModifiers() == Qt::NoModifier)
         return;
     withSelection(10000, [this](const QList<Row> &rows) {
-        const QStringList paths = localPaths(rows, false);
+        QList<Row> remote;
+        QList<Row> local;
+        for (const Row &r : rows)
+            (r.isRemote() ? remote : local) << r;
+        const QStringList paths = localPaths(local, false);
+        if (!remote.isEmpty())
+            return deleteRemote(remote, paths);
         if (paths.isEmpty())
             return;
         const QString what = paths.size() == 1 ? tr("Move “%1” to the trash?").arg(QFileInfo(paths.first()).fileName()) : tr("Move %1 items to the trash?").arg(paths.size());
         if (QMessageBox::question(this, tr("Move to Trash"), what, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) != QMessageBox::Yes)
             return;
-        QStringList failed;
-        for (const QString &path : paths)
-            if (!QFile::moveToTrash(path))
-                failed << path;
-        if (!failed.isEmpty())
-            QMessageBox::warning(this, tr("Move to Trash"),
-                                 tr("%1 of %2 items could not be moved to the trash, for example:\n%3").arg(failed.size()).arg(paths.size()).arg(failed.first()));
+        moveToTrash(this, paths);
     });
+}
+
+// Items from a server: delete them there, or only the copy on this device.
+// A remote's local_path is a sync folder or a mount (rclone, WinFsp), and
+// deleting there deletes on the server too, so "local" means freeing the
+// space (Trawlr's downloads, a sync client's downloaded data) and keeping
+// the item on the server.
+void MainWindow::deleteRemote(const QList<Row> &rows, const QStringList &localPaths)
+{
+    QStringList servers;
+    bool anyLocalCopy = false, anySynced = false;
+    for (int i = 0; i < rows.size(); ++i) {
+        const Row &r = rows.at(i);
+        if (!servers.contains(r.remote))
+            servers << r.remote;
+        const bool look = i < kSyncedChecks;
+        if (hasLocalCopy(r, look)) {
+            anyLocalCopy = true;
+        } else if (look && !anySynced) {
+            const QString path = r.onDiskPath();
+            anySynced = !path.isEmpty() && !Platform::isCloudPlaceholder(path);
+        }
+    }
+    const QString server = servers.size() == 1 ? servers.first() : tr("their servers");
+    // From the service's status; a service too old to say counts as Nextcloud.
+    bool allNextcloud = true, allReadOnly = true;
+    for (const QString &name : std::as_const(servers)) {
+        const QJsonObject info = m_remoteInfo.value(name);
+        allNextcloud &= info.value("kind").toString(QStringLiteral("nextcloud")) == QLatin1String("nextcloud");
+        allReadOnly &= info.value("read_only").toBool();
+    }
+
+    QMessageBox box(QMessageBox::Question, tr("Delete"), QString(), QMessageBox::NoButton, this);
+    box.setTextFormat(Qt::RichText);
+    box.setText(rows.size() == 1 ? tr("Delete “%1” from %2?").arg(rows.first().name.toHtmlEscaped(), server.toHtmlEscaped())
+                                 : tr("Delete %1 items from %2?").arg(rows.size()).arg(server.toHtmlEscaped()));
+    QStringList info;
+    if (allReadOnly) {
+        info << tr("Deleting on %1 is turned off in the Trawlr service's settings (<i>read_only</i>).").arg(server.toHtmlEscaped());
+    } else {
+        info << (rows.size() == 1 ? tr("<b>Delete from %1</b> deletes it on the server and any copy on this device.")
+                                  : tr("<b>Delete from %1</b> deletes them on the server and any copies on this device."))
+                        .arg(server.toHtmlEscaped())
+                    + QLatin1Char(' ')
+                    + (allNextcloud ? tr("Nextcloud keeps deleted files under <i>Deleted files</i> for a while, so they can be restored from there.")
+                                    : tr("A WebDAV server may delete them for good."));
+    }
+    if (anyLocalCopy)
+        info << (rows.size() == 1 ? tr("<b>Delete Local Copy</b> keeps it on %1 and frees the space it takes on this device.")
+                                  : tr("<b>Delete Local Copy</b> keeps them on %1 and frees the space they take on this device."))
+                    .arg(server.toHtmlEscaped());
+    if (anySynced)
+        info << tr("Its local folder is kept in sync with the server, or is a mount of it, so deleting it there would delete it on the server too.");
+    if (!localPaths.isEmpty())
+        info << tr("The other %1 selected items are only on this device and go to the trash either way.").arg(localPaths.size());
+    box.setInformativeText(info.join(QStringLiteral("<br><br>")));
+    QPushButton *onServer = allReadOnly ? nullptr : box.addButton(tr("Delete from %1").arg(server), QMessageBox::DestructiveRole);
+    QPushButton *here = anyLocalCopy ? box.addButton(tr("Delete Local Copy"), QMessageBox::AcceptRole) : nullptr;
+    QPushButton *cancel = box.addButton(QMessageBox::Cancel);
+    // Enter never deletes on a server by accident.
+    box.setDefaultButton(here ? here : cancel);
+    box.setEscapeButton(cancel);
+    box.exec();
+
+    if (box.clickedButton() == here && here) {
+        bool ok = true;
+        for (const Row &r : rows)
+            ok &= freeLocalCopy(r);
+        moveToTrash(this, localPaths);
+        statusBar()->showMessage(ok ? tr("Freed the space on this device; the server keeps its copy.") : tr("Some local copies could not be removed."), 8000);
+        return;
+    }
+    if (!onServer || box.clickedButton() != onServer)
+        return;
+    moveToTrash(this, localPaths);
+    auto *deleter = new RemoteDeleter(this);
+    connect(deleter, &RemoteDeleter::progress, this, [this, server](int done, int total) {
+        if (done < total)
+            statusBar()->showMessage(tr("Deleting from %1… %2 of %3").arg(server).arg(done + 1).arg(total));
+    });
+    // Trawlr's own copies would only be orphans now.
+    connect(deleter, &RemoteDeleter::deleted, this, [](const Row &row) { RemoteCache::freeSpace(row); });
+    connect(deleter, &RemoteDeleter::finished, this, [this, deleter, server, total = rows.size()](const QStringList &failures) {
+        deleter->deleteLater();
+        if (failures.isEmpty()) {
+            statusBar()->showMessage(total == 1 ? tr("Deleted from %1.").arg(server) : tr("Deleted %1 items from %2.").arg(total).arg(server), 8000);
+            return;
+        }
+        statusBar()->clearMessage();
+        const QString message = tr("%1 of %2 items could not be deleted from %3:\n\n%4")
+                                    .arg(failures.size())
+                                    .arg(total)
+                                    .arg(server, failures.mid(0, 5).join(QLatin1Char('\n')));
+        QTimer::singleShot(0, this, [this, message] { QMessageBox::warning(this, tr("Delete"), message); });
+    });
+    deleter->start(rows);
 }
 
 void MainWindow::renameSelected()
@@ -1381,6 +1520,7 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
     const Row item = selection.value(0);
     const bool remoteOnly = item.isRemote() && m_view->selection().count() == 1 && item.onDiskPath().isEmpty();
     bool canPin = false, canFree = false;
+    int looked = 0;
     for (const Row &row : selection) {
         if (!row.isRemote())
             continue;
@@ -1391,6 +1531,7 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
             canPin |= !pinned;
             canFree = canFree || pinned || QFileInfo(RemoteCache::pathFor(row)).isFile();
         }
+        canFree = canFree || hasLocalCopy(row, looked++ < kSyncedChecks);
         if (canPin && canFree)
             break;
     }
@@ -1398,7 +1539,7 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
         if (!menu.isEmpty())
             menu.addSeparator();
         for (const QString &id : group) {
-            if (remoteOnly && (id == "file.rename" || id == "file.trash" || (id == "file.properties" && !RemoteCache::isPinned(item))
+            if (remoteOnly && (id == "file.rename" || (id == "file.properties" && !RemoteCache::isPinned(item))
                                || id == "file.openTerminal" || id == "file.runTerminal"))
                 continue;
             for (const Command &c : std::as_const(m_commands))
@@ -1432,14 +1573,23 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
                 bool ok = true;
                 for (const Row &row : rows)
                     if (row.isRemote())
-                        ok &= RemoteCache::freeSpace(row);
+                        ok &= freeLocalCopy(row);
                 if (!ok)
                     statusBar()->showMessage(tr("Some local copies could not be removed."), 5000);
             });
         });
     }
     addExcludeMenu(&menu);
+    // Items from a server get a choice of where to delete them.
+    const QString trashText = m_trash->text();
+    const QIcon trashIcon = m_trash->icon();
+    if (std::any_of(selection.cbegin(), selection.cend(), [](const Row &r) { return r.isRemote(); })) {
+        m_trash->setText(tr("&Delete…"));
+        m_trash->setIcon(QIcon::fromTheme("edit-delete"));
+    }
     menu.exec(globalPos);
+    m_trash->setText(trashText);
+    m_trash->setIcon(trashIcon);
 }
 
 // The folders a result is in, innermost first, down to (not including) the
