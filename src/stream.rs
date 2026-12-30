@@ -51,6 +51,10 @@ const UPSTREAM_READ_BUF: usize = 64 * 1024;
 /// Maximum small probe fetch size before switching to a continuous pump.
 const SMALL_PROBE_LIMIT: u64 = 512 * 1024;
 
+/// Bounded upstream Range window for `?scrub=1` video-preview frame seeks so
+/// parallel seeks never cancel each other or pull 32 MiB for one keyframe.
+const SCRUB_CHUNK_BYTES: u64 = 1024 * 1024;
+
 /// Granularity of archived blocks in the LRU RAM cache (1 MiB).
 const CACHE_BLOCK_SIZE: u64 = 1024 * 1024;
 
@@ -582,7 +586,11 @@ impl StreamServer {
                 break;
             }
 
-            let path_only = raw_target.split(['?', '#']).next().unwrap_or(raw_target);
+            let (path_only, query_part) = match raw_target.split_once('?') {
+                Some((p, q)) => (p, q.split('#').next().unwrap_or(q)),
+                None => (raw_target.split('#').next().unwrap_or(raw_target), ""),
+            };
+            let is_scrub = query_part.split('&').any(|kv| kv == "scrub=1");
             let token = path_only.strip_prefix('/').and_then(|s| s.split('/').next()).unwrap_or("");
             let entry = {
                 let reg = self.registry.lock().unwrap();
@@ -642,7 +650,7 @@ impl StreamServer {
                 continue;
             }
 
-            if !self.stream_range(&mut stream, &entry, start, end) {
+            if !self.stream_range(&mut stream, &entry, start, end, is_scrub) {
                 break;
             }
             if close_conn {
@@ -651,7 +659,7 @@ impl StreamServer {
         }
     }
 
-    fn stream_range(&self, out: &mut TcpStream, entry: &Arc<StreamEntry>, start: u64, end: u64) -> bool {
+    fn stream_range(&self, out: &mut TcpStream, entry: &Arc<StreamEntry>, start: u64, end: u64, is_scrub: bool) -> bool {
         let mut pos = start;
         let mut scratch = vec![0u8; 256 * 1024];
 
@@ -682,7 +690,20 @@ impl StreamServer {
                 continue;
             }
 
-            // 3. For tiny isolated probes (<= 512 KiB) not covered by an active pump,
+            // 3. Lightweight scrub path (`?scrub=1`): serve bounded 1 MiB
+            // upstream Range chunks directly without touching `active_pump` so
+            // parallel frame-scrub seeks never cancel each other or pull 32 MiB
+            // off NAS storage for a single keyframe.
+            if is_scrub {
+                let chunk_end = end.min(pos + SCRUB_CHUNK_BYTES - 1);
+                if !self.serve_small_range(out, entry, pos, chunk_end) {
+                    return false;
+                }
+                pos = chunk_end + 1;
+                continue;
+            }
+
+            // 4. For tiny isolated probes (<= 512 KiB) not covered by an active pump,
             // fetch the exact small range on a pooled keep-alive connection without
             // disturbing the active sequential playback pump.
             let remaining = end - pos + 1;
@@ -693,7 +714,7 @@ impl StreamServer {
                 return true;
             }
 
-            // 4. Continuous sequential upstream pump starting at exact `pos`!
+            // 5. Continuous sequential upstream pump starting at exact `pos`!
             let pump = self.get_or_start_pump(entry, pos);
             let served = self.read_from_pump(out, &pump, pos, end, &mut scratch);
             if served == 0 {

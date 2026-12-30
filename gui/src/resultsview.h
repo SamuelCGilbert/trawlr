@@ -29,7 +29,7 @@ public:
     qint64 currentRow() const { return m_current; }
     int rowHeight() const { return m_rowH; }
     int iconSize() const { return m_iconSize; }
-    static constexpr int kMaxZoomStep = 7;
+    static constexpr int kMaxZoomStep = 9;
     int zoomStep() const { return m_zoomStep; }
     void setZoomStep(int step);
     void zoomIn() { setZoomStep(m_zoomStep + 1); }

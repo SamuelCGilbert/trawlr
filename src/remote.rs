@@ -643,13 +643,17 @@ impl RemoteManager {
     ) -> Result<ThumbnailData, String> {
         let remote = self.resolved(remote_name)?;
         let clean = validate_rel_path(rel_path)?;
-        let px = size.clamp(32, 1024);
+        let px = size.clamp(32, 1920);
         let password = remote.read_password()?;
         let auth = basic_auth_header(&remote.username, password.as_deref());
 
         if remote.kind == RemoteKind::Nextcloud {
+            // Nextcloud's /files/api/v1/thumbnail/{w}/{h}/ endpoint crops to the
+            // requested w:h aspect ratio. Request 16:9 for videos so widescreen
+            // clips are not cropped into a 1:1 square.
+            let h = if is_video_ext(&clean) { (px * 9 / 16).max(32) } else { px };
             let url = format!(
-                "{}/index.php/apps/files/api/v1/thumbnail/{px}/{px}/{}",
+                "{}/index.php/apps/files/api/v1/thumbnail/{px}/{h}/{}",
                 remote.base_url,
                 percent_encode_path(&clean)
             );
@@ -726,6 +730,14 @@ fn is_direct_image_ext(path: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "ico" | "svg"
+    )
+}
+
+fn is_video_ext(path: &str) -> bool {
+    let Some(ext) = path.rsplit('.').next() else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "flv" | "ts" | "mts" | "m2ts" | "mpg" | "mpeg" | "ogv" | "3gp" | "asf" | "vob"
     )
 }
 
@@ -1721,7 +1733,7 @@ mod tests {
                     }
                     let tree = s_state.lock().unwrap();
                     if method == "GET" {
-                        if path == "/index.php/apps/files/api/v1/thumbnail/256/256/Videos/clip.mp4" {
+                        if path == "/index.php/apps/files/api/v1/thumbnail/256/144/Videos/clip.mp4" {
                             let body = b"\xff\xd8\xff\xe0fake-jpeg-thumb";
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

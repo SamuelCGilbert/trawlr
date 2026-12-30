@@ -267,7 +267,7 @@ ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollA
     });
 }
 
-static constexpr int kZoomSizes[] = {0, 32, 48, 64, 96, 128, 192, 256};
+static constexpr int kZoomSizes[] = {0, 32, 48, 64, 96, 128, 192, 256, 384, 512};
 
 void ResultsView::updateMetrics()
 {

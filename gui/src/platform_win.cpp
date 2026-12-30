@@ -507,16 +507,20 @@ QImage extractVideoViaFfmpegWin(const QString &source, double timestampSec, int 
     proc.start(ffmpeg, {
         QStringLiteral("-v"), QStringLiteral("error"),
         QStringLiteral("-nostdin"),
+        QStringLiteral("-noaccurate_seek"),
+        QStringLiteral("-probesize"), QStringLiteral("65536"),
+        QStringLiteral("-analyzeduration"), QStringLiteral("0"),
+        QStringLiteral("-flags2"), QStringLiteral("fast"),
         QStringLiteral("-ss"), ss,
         QStringLiteral("-i"), source,
         QStringLiteral("-frames:v"), QStringLiteral("1"),
         QStringLiteral("-vf"), filter,
         QStringLiteral("-f"), QStringLiteral("image2pipe"),
         QStringLiteral("-vcodec"), QStringLiteral("mjpeg"),
-        QStringLiteral("-q:v"), QStringLiteral("4"),
+        QStringLiteral("-q:v"), QStringLiteral("5"),
         QStringLiteral("-"),
     });
-    if (!proc.waitForFinished(15000)) {
+    if (!proc.waitForFinished(12000)) {
         proc.kill();
         proc.waitForFinished(1000);
         return {};
@@ -538,34 +542,183 @@ QImage extractVideoViaFfmpegWin(const QString &source, double timestampSec, int 
     return img;
 }
 
+// Per-worker reusable Media Foundation reader so consecutive scrub seeks on
+// the same video skip re-opening HTTP/disk, re-parsing the moov atom, and
+// recreating the hardware video decoder.
+struct CachedMfReader {
+    bool comInit = false;
+    bool mfInit = false;
+    QString source;
+    IMFSourceReader *reader = nullptr;
+    UINT32 width = 0;
+    UINT32 height = 0;
+    LONG stride = 0;
+    double duration = -1.0;
+
+    ~CachedMfReader() { reset(); }
+
+    void releaseReader()
+    {
+        if (reader) {
+            reader->Release();
+            reader = nullptr;
+        }
+        source.clear();
+        width = height = 0;
+        stride = 0;
+        duration = -1.0;
+    }
+
+    void reset()
+    {
+        releaseReader();
+        if (mfInit) {
+            MFShutdown();
+            mfInit = false;
+        }
+        if (comInit) {
+            CoUninitialize();
+            comInit = false;
+        }
+    }
+
+    bool ensureOpen(const QString &src)
+    {
+        if (reader && source == src)
+            return true;
+        releaseReader();
+        if (!comInit)
+            comInit = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        if (!mfInit)
+            mfInit = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+        if (!mfInit)
+            return false;
+        IMFSourceReader *r = openMfReader(src);
+        if (!r)
+            return false;
+
+        PROPVARIANT var;
+        PropVariantInit(&var);
+        if (SUCCEEDED(r->GetPresentationAttribute(DWORD(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &var))) {
+            if (var.vt == VT_UI8 && var.uhVal.QuadPart > 0)
+                duration = double(var.uhVal.QuadPart) / 10000000.0;
+            else if (var.vt == VT_I8 && var.hVal.QuadPart > 0)
+                duration = double(var.hVal.QuadPart) / 10000000.0;
+            PropVariantClear(&var);
+        }
+
+        r->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+        r->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+
+        IMFMediaType *reqType = nullptr;
+        bool typeOk = false;
+        if (SUCCEEDED(MFCreateMediaType(&reqType)) && reqType) {
+            reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            typeOk = SUCCEEDED(r->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, reqType));
+            reqType->Release();
+        }
+        if (!typeOk) {
+            r->Release();
+            return false;
+        }
+
+        IMFMediaType *actualType = nullptr;
+        if (SUCCEEDED(r->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actualType)) && actualType) {
+            MFGetAttributeSize(actualType, MF_MT_FRAME_SIZE, &width, &height);
+            UINT32 rawStride = 0;
+            if (SUCCEEDED(actualType->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)))
+                stride = static_cast<LONG>(rawStride);
+            actualType->Release();
+        }
+        reader = r;
+        source = src;
+        return true;
+    }
+
+    QImage readAt(double timestampSec)
+    {
+        if (!reader)
+            return {};
+        PROPVARIANT pos;
+        PropVariantInit(&pos);
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = LONGLONG(qMax(0.0, timestampSec) * 10000000.0);
+        const HRESULT shr = reader->SetCurrentPosition(GUID_NULL, pos);
+        PropVariantClear(&pos);
+        if (FAILED(shr)) {
+            releaseReader();
+            return {};
+        }
+
+        IMFSample *sample = nullptr;
+        for (int attempt = 0; attempt < 8 && !sample; ++attempt) {
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            const HRESULT rhr = reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample);
+            if (FAILED(rhr)) {
+                releaseReader();
+                return {};
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+                break;
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                IMFMediaType *mt = nullptr;
+                if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &mt)) && mt) {
+                    MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &width, &height);
+                    UINT32 rawStride = 0;
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)))
+                        stride = static_cast<LONG>(rawStride);
+                    mt->Release();
+                }
+            }
+        }
+
+        QImage out;
+        if (sample && width > 0 && height > 0) {
+            IMFMediaBuffer *buf = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                BYTE *data = nullptr;
+                DWORD curLen = 0;
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &curLen)) && data) {
+                    const int rowBytes = int(width) * 4;
+                    const int absStride = stride != 0 ? int(std::abs(stride)) : rowBytes;
+                    if (absStride >= rowBytes && DWORD(absStride) * height <= curLen) {
+                        QImage img(int(width), int(height), QImage::Format_RGB32);
+                        if (!img.isNull()) {
+                            const bool bottomUp = stride < 0;
+                            for (UINT32 y = 0; y < height; ++y) {
+                                const UINT32 srcY = bottomUp ? (height - 1 - y) : y;
+                                std::memcpy(img.scanLine(int(y)), data + size_t(srcY) * size_t(absStride), size_t(rowBytes));
+                            }
+                            out = img;
+                        }
+                    }
+                    buf->Unlock();
+                }
+                buf->Release();
+            }
+            sample->Release();
+        }
+        return out;
+    }
+};
+
+CachedMfReader &threadMfReader()
+{
+    static thread_local CachedMfReader inst;
+    return inst;
+}
+
 } // namespace
 
 double Platform::probeVideoDuration(const QString &source)
 {
     if (source.isEmpty())
         return -1.0;
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool mfOk = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
-    double duration = -1.0;
-    if (mfOk) {
-        if (IMFSourceReader *reader = openMfReader(source)) {
-            PROPVARIANT var;
-            PropVariantInit(&var);
-            if (SUCCEEDED(reader->GetPresentationAttribute(DWORD(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &var))) {
-                if (var.vt == VT_UI8 && var.uhVal.QuadPart > 0)
-                    duration = double(var.uhVal.QuadPart) / 10000000.0;
-                else if (var.vt == VT_I8 && var.hVal.QuadPart > 0)
-                    duration = double(var.hVal.QuadPart) / 10000000.0;
-                PropVariantClear(&var);
-            }
-            reader->Release();
-        }
-        MFShutdown();
-    }
-    if (SUCCEEDED(com))
-        CoUninitialize();
-    if (duration > 0.0 && duration < 86400.0 * 30.0)
-        return duration;
+    auto &mf = threadMfReader();
+    if (mf.ensureOpen(source) && mf.duration > 0.0 && mf.duration < 86400.0 * 30.0)
+        return mf.duration;
 
     static const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
     if (!ffprobe.isEmpty()) {
@@ -593,95 +746,13 @@ QImage Platform::extractVideoFrame(const QString &source, double timestampSec, i
 {
     if (source.isEmpty() || maxPx <= 0)
         return {};
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool mfOk = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    auto &mf = threadMfReader();
     QImage out;
-    if (mfOk) {
-        if (IMFSourceReader *reader = openMfReader(source)) {
-            reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-            reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
-
-            IMFMediaType *reqType = nullptr;
-            if (SUCCEEDED(MFCreateMediaType(&reqType)) && reqType) {
-                reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                const bool typeOk = SUCCEEDED(reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, reqType));
-                reqType->Release();
-
-                if (typeOk) {
-                    if (timestampSec > 0.0) {
-                        PROPVARIANT pos;
-                        PropVariantInit(&pos);
-                        pos.vt = VT_I8;
-                        pos.hVal.QuadPart = LONGLONG(timestampSec * 10000000.0);
-                        reader->SetCurrentPosition(GUID_NULL, pos);
-                        PropVariantClear(&pos);
-                    }
-
-                    IMFMediaType *actualType = nullptr;
-                    UINT32 width = 0, height = 0;
-                    LONG stride = 0;
-                    if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actualType)) && actualType) {
-                        MFGetAttributeSize(actualType, MF_MT_FRAME_SIZE, &width, &height);
-                        UINT32 rawStride = 0;
-                        if (SUCCEEDED(actualType->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)))
-                            stride = static_cast<LONG>(rawStride);
-                        actualType->Release();
-                    }
-
-                    IMFSample *sample = nullptr;
-                    for (int attempt = 0; attempt < 8 && !sample; ++attempt) {
-                        DWORD flags = 0;
-                        LONGLONG ts = 0;
-                        const HRESULT rhr = reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample);
-                        if (FAILED(rhr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
-                            break;
-                        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                            IMFMediaType *mt = nullptr;
-                            if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &mt)) && mt) {
-                                MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &width, &height);
-                                UINT32 rawStride = 0;
-                                if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)))
-                                    stride = static_cast<LONG>(rawStride);
-                                mt->Release();
-                            }
-                        }
-                    }
-
-                    if (sample && width > 0 && height > 0) {
-                        IMFMediaBuffer *buf = nullptr;
-                        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                            BYTE *data = nullptr;
-                            DWORD curLen = 0;
-                            if (SUCCEEDED(buf->Lock(&data, nullptr, &curLen)) && data) {
-                                const int rowBytes = int(width) * 4;
-                                const int absStride = stride != 0 ? int(std::abs(stride)) : rowBytes;
-                                if (absStride >= rowBytes && DWORD(absStride) * height <= curLen) {
-                                    QImage img(int(width), int(height), QImage::Format_RGB32);
-                                    if (!img.isNull()) {
-                                        const bool bottomUp = stride < 0;
-                                        for (UINT32 y = 0; y < height; ++y) {
-                                            const UINT32 srcY = bottomUp ? (height - 1 - y) : y;
-                                            std::memcpy(img.scanLine(int(y)), data + size_t(srcY) * size_t(absStride), size_t(rowBytes));
-                                        }
-                                        out = img;
-                                    }
-                                }
-                                buf->Unlock();
-                            }
-                            buf->Release();
-                        }
-                        sample->Release();
-                    }
-                }
-            }
-            reader->Release();
-        }
-        MFShutdown();
+    if (mf.ensureOpen(source)) {
+        out = mf.readAt(timestampSec);
+        if (out.isNull() && mf.ensureOpen(source))
+            out = mf.readAt(timestampSec);
     }
-    if (SUCCEEDED(com))
-        CoUninitialize();
-
     if (!out.isNull()) {
         if (out.width() > maxPx || out.height() > maxPx)
             out = out.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);

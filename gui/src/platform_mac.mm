@@ -293,34 +293,46 @@ QImage Platform::extractVideoFrame(const QString &source, double timestampSec, i
         return {};
     const QString filter = QStringLiteral("scale=%1:%1:force_original_aspect_ratio=decrease").arg(maxPx);
     const QString ss = QString::number(qMax(0.0, timestampSec), 'f', 2);
-    QProcess proc;
-    proc.start(ffmpeg, {
-        QStringLiteral("-v"), QStringLiteral("error"),
-        QStringLiteral("-nostdin"),
-        QStringLiteral("-ss"), ss,
-        QStringLiteral("-i"), source,
-        QStringLiteral("-frames:v"), QStringLiteral("1"),
-        QStringLiteral("-vf"), filter,
-        QStringLiteral("-f"), QStringLiteral("image2pipe"),
-        QStringLiteral("-vcodec"), QStringLiteral("mjpeg"),
-        QStringLiteral("-q:v"), QStringLiteral("4"),
-        QStringLiteral("-"),
-    });
-    if (!proc.waitForFinished(15000) || proc.exitCode() != 0) {
-        if (proc.state() != QProcess::NotRunning) {
-            proc.kill();
-            proc.waitForFinished(1000);
+
+    auto run = [&](bool fastKeySeek) -> QImage {
+        QStringList args = {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-nostdin")};
+        if (fastKeySeek) {
+            args << QStringLiteral("-noaccurate_seek")
+                 << QStringLiteral("-probesize") << QStringLiteral("65536")
+                 << QStringLiteral("-analyzeduration") << QStringLiteral("0")
+                 << QStringLiteral("-flags2") << QStringLiteral("fast");
         }
-        return {};
-    }
-    QBuffer buf;
-    buf.setData(proc.readAllStandardOutput());
-    if (!buf.open(QIODevice::ReadOnly))
-        return {};
-    QImageReader reader(&buf);
-    reader.setAutoTransform(true);
-    QImage img = reader.read();
-    if (!img.isNull() && (img.width() > maxPx || img.height() > maxPx))
-        img = img.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        args << QStringLiteral("-ss") << ss
+             << QStringLiteral("-i") << source
+             << QStringLiteral("-frames:v") << QStringLiteral("1")
+             << QStringLiteral("-vf") << filter
+             << QStringLiteral("-f") << QStringLiteral("image2pipe")
+             << QStringLiteral("-vcodec") << QStringLiteral("mjpeg")
+             << QStringLiteral("-q:v") << QStringLiteral("5")
+             << QStringLiteral("-");
+        QProcess proc;
+        proc.start(ffmpeg, args);
+        if (!proc.waitForFinished(12000) || proc.exitCode() != 0) {
+            if (proc.state() != QProcess::NotRunning) {
+                proc.kill();
+                proc.waitForFinished(1000);
+            }
+            return {};
+        }
+        QBuffer buf;
+        buf.setData(proc.readAllStandardOutput());
+        if (!buf.open(QIODevice::ReadOnly))
+            return {};
+        QImageReader reader(&buf);
+        reader.setAutoTransform(true);
+        QImage img = reader.read();
+        if (!img.isNull() && (img.width() > maxPx || img.height() > maxPx))
+            img = img.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return img;
+    };
+
+    QImage img = run(true);
+    if (img.isNull())
+        img = run(false);
     return img;
 }

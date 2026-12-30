@@ -1911,9 +1911,11 @@ private slots:
         QApplication::sendEvent(view->viewport(), &ctrlDown);
         QCOMPARE(popup->previewSize(), HoverPreviewPopup::kDefaultPreviewPx);
 
-        // Resize larger, then Reset Zoom (Ctrl+0) resets the hover preview size when visible.
-        QApplication::sendEvent(view->viewport(), &ctrlUp);
-        QCOMPARE(popup->previewSize(), bigger);
+        // Resize all the way to max (1920 px), then Reset Zoom (Ctrl+0) resets it.
+        for (int i = 0; i < 12; ++i)
+            QApplication::sendEvent(view->viewport(), &ctrlUp);
+        QCOMPARE(popup->previewSize(), HoverPreviewPopup::kMaxPreviewPx);
+        QCOMPARE(HoverPreviewPopup::kMaxPreviewPx, 1920);
         view->resetZoom();
         QCOMPARE(popup->previewSize(), HoverPreviewPopup::kDefaultPreviewPx);
 

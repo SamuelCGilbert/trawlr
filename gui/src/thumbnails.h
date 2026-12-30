@@ -22,7 +22,7 @@
 class ThumbnailCache : public QObject {
     Q_OBJECT
 public:
-    static constexpr int kThumbPx = 256;
+    static constexpr int kThumbPx = 384;
 
     static ThumbnailCache *instance();
 

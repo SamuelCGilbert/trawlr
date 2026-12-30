@@ -26,10 +26,11 @@
 
 namespace {
 
-constexpr int kSizes[] = {200, 260, 320, 400, 480, 580, 680, 800, 960};
+constexpr int kSizes[] = {200, 280, 380, 500, 640, 820, 1040, 1280, 1560, 1920};
 constexpr int kSizeCount = int(sizeof(kSizes) / sizeof(kSizes[0]));
+constexpr int kWorkerCount = 3;
 constexpr int kFramePad = 8;
-constexpr int kHiResPx = 960;
+constexpr int kMaxPrefetchQueue = 8;
 constexpr qint64 kMaxDirectImageBytes = 150LL * 1024 * 1024;
 const QString kHoverSizeKey = QStringLiteral("view/hoverPreviewSize");
 
@@ -163,6 +164,13 @@ private:
     quint64 m_nextQid = 0;
 };
 
+QString withScrubQuery(const QString &url)
+{
+    if (url.isEmpty() || url.contains(QLatin1String("scrub=1")))
+        return url;
+    return url + (url.contains(QLatin1Char('?')) ? QLatin1String("&scrub=1") : QLatin1String("?scrub=1"));
+}
+
 QString resolveVideoSource(const Row &row, HoverDaemonConn &conn)
 {
     if (!row.isRemote()) {
@@ -171,9 +179,6 @@ QString resolveVideoSource(const Row &row, HoverDaemonConn &conn)
             return {};
         return p;
     }
-    // Prefer a fast local copy (e.g. synced non-placeholder file on disk),
-    // otherwise mint a localhost HTTP Range stream URL via trawlrd so seeking
-    // stays sub-second even on multi-GB cloud videos.
     const QString local = row.openablePath();
     if (!local.isEmpty() && !Platform::isNetworkOrFusePath(local))
         return local;
@@ -185,7 +190,7 @@ QString resolveVideoSource(const Row &row, HoverDaemonConn &conn)
     }, 10000);
     const QString url = st.value(QStringLiteral("url")).toString();
     if (st.value(QStringLiteral("ok")).toBool() && !url.isEmpty())
-        return url;
+        return withScrubQuery(url);
 
     return local;
 }
@@ -244,7 +249,7 @@ QImage loadHighRes(const Row &row, int maxPx, HoverDaemonConn &conn)
 HoverPreviewPopup::HoverPreviewPopup(QWidget *parent)
     : QWidget(parent, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput),
       m_hiResCache(64),
-      m_frameCache(96)
+      m_frameCache(160)
 {
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
@@ -253,8 +258,12 @@ HoverPreviewPopup::HoverPreviewPopup(QWidget *parent)
     m_targetPx = qBound(kMinPreviewPx, QSettings().value(kHoverSizeKey, kDefaultPreviewPx).toInt(), kMaxPreviewPx);
 
     m_scrubDebounce.setSingleShot(true);
-    m_scrubDebounce.setInterval(80);
+    m_scrubDebounce.setInterval(20);
     connect(&m_scrubDebounce, &QTimer::timeout, this, &HoverPreviewPopup::scheduleScrubDecode);
+
+    m_prewarmTimer.setSingleShot(true);
+    m_prewarmTimer.setInterval(240);
+    connect(&m_prewarmTimer, &QTimer::timeout, this, &HoverPreviewPopup::startVideoPrewarm);
 
     if (qApp)
         connect(qApp, &QCoreApplication::aboutToQuit, this, &HoverPreviewPopup::shutdown);
@@ -268,35 +277,69 @@ HoverPreviewPopup::~HoverPreviewPopup()
 void HoverPreviewPopup::shutdown()
 {
     m_scrubDebounce.stop();
+    m_prewarmTimer.stop();
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_stop = true;
-        m_hasPending = false;
+        m_hasInteractive = false;
+        m_prefetchQueue.clear();
     }
     m_cv.notify_all();
-    if (m_worker.joinable())
-        m_worker.join();
+    for (std::thread &t : m_workers) {
+        if (t.joinable())
+            t.join();
+    }
+    m_workers.clear();
     m_started = false;
 }
 
-void HoverPreviewPopup::ensureWorker()
+void HoverPreviewPopup::ensureWorkers()
 {
     if (m_started)
         return;
     m_started = true;
     m_stop = false;
-    m_worker = std::thread([this] { workerLoop(); });
+    m_workers.reserve(kWorkerCount);
+    for (int i = 0; i < kWorkerCount; ++i)
+        m_workers.emplace_back([this] { workerLoop(); });
 }
 
-void HoverPreviewPopup::dispatchWork(const WorkItem &item)
+void HoverPreviewPopup::clearPrefetchLocked()
 {
-    ensureWorker();
+    m_prefetchQueue.clear();
+}
+
+void HoverPreviewPopup::dispatchInteractive(const WorkItem &item)
+{
+    ensureWorkers();
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_pending = item;
-        m_hasPending = true;
+        m_interactive = item;
+        m_hasInteractive = true;
     }
     m_cv.notify_one();
+}
+
+void HoverPreviewPopup::enqueuePrefetch(const WorkItem &item)
+{
+    ensureWorkers();
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        while (int(m_prefetchQueue.size()) >= kMaxPrefetchQueue)
+            m_prefetchQueue.pop_back();
+        m_prefetchQueue.push_back(item);
+    }
+    m_cv.notify_one();
+}
+
+int HoverPreviewPopup::desiredFetchPx() const
+{
+    return qBound(960, m_targetPx, kMaxPreviewPx);
+}
+
+double HoverPreviewPopup::scrubStepSec() const
+{
+    return m_duration > 0.0 ? qBound(1.0, m_duration / 24.0, 30.0) : 10.0;
 }
 
 void HoverPreviewPopup::showFor(const Row &row, const QRect &anchorGlobal, const QPixmap &initialThumb)
@@ -310,20 +353,28 @@ void HoverPreviewPopup::showFor(const Row &row, const QRect &anchorGlobal, const
     }
 
     m_scrubDebounce.stop();
+    m_prewarmTimer.stop();
     m_row = row;
     m_rowKey = key;
     m_isVideo = ThumbnailCache::isVideoExt(extLowerOf(row.name));
     m_scrubActive = false;
     m_scrubLoading = false;
+    m_lastScrubDir = 1;
     m_scrubPos = 0.0;
     m_scrubWheelAccum = 0;
     m_duration = m_durations.value(key, -1.0);
-    m_hasHiRes = false;
+    m_loadedHiResPx = 0;
+    m_prefetchInFlight.clear();
     ++m_token;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_hasInteractive = false;
+        clearPrefetchLocked();
+    }
 
     if (const QPixmap *cached = m_hiResCache.object(key)) {
         m_pixmap = *cached;
-        m_hasHiRes = true;
+        m_loadedHiResPx = qMax(cached->width(), cached->height());
     } else {
         m_pixmap = initialThumb;
     }
@@ -334,20 +385,24 @@ void HoverPreviewPopup::showFor(const Row &row, const QRect &anchorGlobal, const
     update();
 
     const int curMax = m_pixmap.isNull() ? 0 : qMax(m_pixmap.width(), m_pixmap.height());
-    if (!m_hasHiRes && (m_pixmap.isNull() || curMax < m_targetPx)) {
+    const int wantPx = desiredFetchPx();
+    if (m_loadedHiResPx < m_targetPx && (m_pixmap.isNull() || curMax < m_targetPx)) {
         WorkItem item;
+        item.kind = JobKind::HighRes;
         item.token = m_token;
         item.row = m_row;
         item.rowKey = m_rowKey;
-        item.isScrub = false;
-        item.maxPx = kHiResPx;
-        dispatchWork(item);
+        item.maxPx = wantPx;
+        dispatchInteractive(item);
     }
+
+    if (m_isVideo)
+        m_prewarmTimer.start();
 }
 
 void HoverPreviewPopup::updateFallbackThumb(const QString &rowKey, const QPixmap &thumb)
 {
-    if (!isVisible() || rowKey != m_rowKey || m_hasHiRes || m_scrubActive || thumb.isNull())
+    if (!isVisible() || rowKey != m_rowKey || m_loadedHiResPx > 0 || m_scrubActive || thumb.isNull())
         return;
     if (m_pixmap.isNull() || qMax(thumb.width(), thumb.height()) > qMax(m_pixmap.width(), m_pixmap.height())) {
         m_pixmap = thumb;
@@ -359,14 +414,17 @@ void HoverPreviewPopup::updateFallbackThumb(const QString &rowKey, const QPixmap
 void HoverPreviewPopup::hidePreview()
 {
     m_scrubDebounce.stop();
+    m_prewarmTimer.stop();
     ++m_token;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_hasPending = false;
+        m_hasInteractive = false;
+        clearPrefetchLocked();
     }
     m_rowKey.clear();
     m_scrubActive = false;
     m_scrubLoading = false;
+    m_prefetchInFlight.clear();
     m_sizeWheelAccum = 0;
     m_scrubWheelAccum = 0;
     if (isVisible())
@@ -386,14 +444,14 @@ void HoverPreviewPopup::setPreviewSize(int px)
     update();
 
     const int curMax = m_pixmap.isNull() ? 0 : qMax(m_pixmap.width(), m_pixmap.height());
-    if (!m_hasHiRes && !m_scrubActive && curMax < m_targetPx && !m_rowKey.isEmpty()) {
+    if (!m_scrubActive && curMax < m_targetPx && m_loadedHiResPx < m_targetPx && !m_rowKey.isEmpty()) {
         WorkItem item;
+        item.kind = JobKind::HighRes;
         item.token = m_token;
         item.row = m_row;
         item.rowKey = m_rowKey;
-        item.isScrub = false;
-        item.maxPx = kHiResPx;
-        dispatchWork(item);
+        item.maxPx = desiredFetchPx();
+        dispatchInteractive(item);
     }
 }
 
@@ -450,7 +508,9 @@ bool HoverPreviewPopup::scrubByWheel(QWheelEvent *e)
         m_scrubWheelAccum -= 120;
     }
     if (steps != 0) {
-        const double stepSec = m_duration > 0.0 ? qBound(1.0, m_duration / 24.0, 30.0) : 10.0;
+        m_prewarmTimer.stop();
+        m_lastScrubDir = steps > 0 ? 1 : -1;
+        const double stepSec = scrubStepSec();
         double next = m_scrubPos + double(steps) * stepSec;
         if (m_duration > 0.0)
             next = qBound(0.0, next, qMax(0.0, m_duration - 0.5));
@@ -464,9 +524,14 @@ bool HoverPreviewPopup::scrubByWheel(QWheelEvent *e)
             m_pixmap = *cached;
             m_scrubLoading = false;
             updateLayoutAndPosition();
+            scheduleNeighborPrefetch(m_lastScrubDir);
         } else {
+            const bool firstRequest = !m_scrubLoading;
             m_scrubLoading = true;
-            m_scrubDebounce.start();
+            if (firstRequest && !m_scrubDebounce.isActive())
+                scheduleScrubDecode();
+            else
+                m_scrubDebounce.start();
         }
         update();
     }
@@ -474,20 +539,76 @@ bool HoverPreviewPopup::scrubByWheel(QWheelEvent *e)
     return true;
 }
 
+void HoverPreviewPopup::startVideoPrewarm()
+{
+    if (!isVisible() || !m_isVideo || m_rowKey.isEmpty())
+        return;
+    const QString knownSrc = m_sources.value(m_rowKey);
+    if (!knownSrc.isEmpty() && m_duration > 0.0) {
+        scheduleNeighborPrefetch(1);
+        return;
+    }
+    WorkItem item;
+    item.kind = JobKind::Prewarm;
+    item.token = m_token;
+    item.row = m_row;
+    item.rowKey = m_rowKey;
+    item.needDuration = (m_duration <= 0.0);
+    item.knownSource = knownSrc;
+    item.maxPx = desiredFetchPx();
+    enqueuePrefetch(item);
+}
+
 void HoverPreviewPopup::scheduleScrubDecode()
 {
     if (!isVisible() || !m_isVideo || m_rowKey.isEmpty())
         return;
     WorkItem item;
+    item.kind = JobKind::Scrub;
     item.token = m_token;
     item.row = m_row;
     item.rowKey = m_rowKey;
-    item.isScrub = true;
     item.timestampSec = m_scrubPos;
     item.needDuration = (m_duration <= 0.0);
     item.knownSource = m_sources.value(m_rowKey);
-    item.maxPx = kHiResPx;
-    dispatchWork(item);
+    item.maxPx = desiredFetchPx();
+    dispatchInteractive(item);
+    if (!item.knownSource.isEmpty() && m_duration > 0.0)
+        scheduleNeighborPrefetch(m_lastScrubDir);
+}
+
+void HoverPreviewPopup::scheduleNeighborPrefetch(int dir)
+{
+    if (!isVisible() || !m_isVideo || m_rowKey.isEmpty())
+        return;
+    const QString src = m_sources.value(m_rowKey);
+    if (src.isEmpty())
+        return;
+    const double step = scrubStepSec();
+    const double maxTs = m_duration > 0.0 ? qMax(0.0, m_duration - 0.5) : 36000.0;
+    const int fetchPx = desiredFetchPx();
+
+    // Prefetch 3 stops ahead in the scrub direction plus 1 stop behind so
+    // consecutive wheel notches hit the cache in 0 ms.
+    const int offsets[] = {dir, 2 * dir, 3 * dir, -dir};
+    for (int off : offsets) {
+        const double ts = qBound(0.0, m_scrubPos + double(off) * step, maxTs);
+        if (std::abs(ts - m_scrubPos) < 0.25)
+            continue;
+        const QString fkey = frameCacheKey(m_rowKey, ts);
+        if (m_frameCache.contains(fkey) || m_prefetchInFlight.contains(fkey))
+            continue;
+        m_prefetchInFlight.insert(fkey);
+        WorkItem item;
+        item.kind = JobKind::Prefetch;
+        item.token = m_token;
+        item.row = m_row;
+        item.rowKey = m_rowKey;
+        item.timestampSec = ts;
+        item.knownSource = src;
+        item.maxPx = fetchPx;
+        enqueuePrefetch(item);
+    }
 }
 
 void HoverPreviewPopup::workerLoop()
@@ -497,18 +618,34 @@ void HoverPreviewPopup::workerLoop()
         WorkItem item;
         {
             std::unique_lock<std::mutex> lk(m_mutex);
-            m_cv.wait(lk, [this] { return m_stop || m_hasPending; });
+            m_cv.wait(lk, [this] { return m_stop || m_hasInteractive || !m_prefetchQueue.empty(); });
             if (m_stop)
                 return;
-            item = std::move(m_pending);
-            m_hasPending = false;
+            if (m_hasInteractive) {
+                item = std::move(m_interactive);
+                m_hasInteractive = false;
+            } else {
+                item = std::move(m_prefetchQueue.front());
+                m_prefetchQueue.pop_front();
+            }
         }
 
         QImage img;
         double duration = -1.0;
         QString source = item.knownSource;
 
-        if (item.isScrub) {
+        switch (item.kind) {
+        case JobKind::HighRes:
+            img = loadHighRes(item.row, item.maxPx, conn);
+            break;
+        case JobKind::Prewarm:
+            if (source.isEmpty())
+                source = resolveVideoSource(item.row, conn);
+            if (!source.isEmpty() && item.needDuration)
+                duration = Platform::probeVideoDuration(source);
+            break;
+        case JobKind::Scrub:
+        case JobKind::Prefetch:
             if (source.isEmpty())
                 source = resolveVideoSource(item.row, conn);
             if (!source.isEmpty()) {
@@ -518,26 +655,25 @@ void HoverPreviewPopup::workerLoop()
                 if (duration > 0.0)
                     seekSec = qBound(0.0, seekSec, qMax(0.0, duration - 0.5));
                 img = Platform::extractVideoFrame(source, seekSec, item.maxPx);
-                if (img.isNull() && seekSec > 0.0)
+                if (img.isNull() && seekSec > 0.0 && item.kind == JobKind::Scrub)
                     img = Platform::extractVideoFrame(source, 0.0, item.maxPx);
             }
-        } else {
-            img = loadHighRes(item.row, item.maxPx, conn);
+            break;
         }
 
         QPointer<HoverPreviewPopup> self(this);
         QMetaObject::invokeMethod(
             this,
-            [self, tok = item.token, key = item.rowKey, scrub = item.isScrub, ts = item.timestampSec,
+            [self, kind = item.kind, tok = item.token, key = item.rowKey, ts = item.timestampSec,
              img = std::move(img), duration, source = std::move(source)] {
                 if (self)
-                    self->onWorkFinished(tok, key, scrub, ts, img, duration, source);
+                    self->onWorkFinished(kind, tok, key, ts, img, duration, source);
             },
             Qt::QueuedConnection);
     }
 }
 
-void HoverPreviewPopup::onWorkFinished(quint64 token, const QString &rowKey, bool isScrub, double timestampSec,
+void HoverPreviewPopup::onWorkFinished(JobKind kind, quint64 token, const QString &rowKey, double timestampSec,
                                        const QImage &img, double durationSec, const QString &resolvedSource)
 {
     if (!resolvedSource.isEmpty())
@@ -545,28 +681,44 @@ void HoverPreviewPopup::onWorkFinished(quint64 token, const QString &rowKey, boo
     if (durationSec > 0.0)
         m_durations.insert(rowKey, durationSec);
 
+    if (kind == JobKind::Prefetch)
+        m_prefetchInFlight.remove(frameCacheKey(rowKey, timestampSec));
+
     if (!img.isNull()) {
         QPixmap pm = QPixmap::fromImage(img);
-        if (isScrub) {
+        if (kind == JobKind::Scrub || kind == JobKind::Prefetch) {
             const double effectiveTs = durationSec > 0.0 ? qBound(0.0, timestampSec, qMax(0.0, durationSec - 0.5)) : timestampSec;
             m_frameCache.insert(frameCacheKey(rowKey, effectiveTs), new QPixmap(pm));
-        } else {
+        } else if (kind == JobKind::HighRes) {
             m_hiResCache.insert(rowKey, new QPixmap(pm));
         }
+
         if (token == m_token && rowKey == m_rowKey && isVisible()) {
-            if (isScrub) {
-                if (durationSec > 0.0) {
-                    m_duration = durationSec;
-                    m_scrubPos = qBound(0.0, m_scrubPos, qMax(0.0, m_duration - 0.5));
-                }
+            if (durationSec > 0.0) {
+                m_duration = durationSec;
+                m_scrubPos = qBound(0.0, m_scrubPos, qMax(0.0, m_duration - 0.5));
+            }
+            if (kind == JobKind::Scrub) {
                 m_scrubLoading = false;
                 m_pixmap = pm;
-            } else if (!m_scrubActive) {
-                m_hasHiRes = true;
+                updateLayoutAndPosition();
+                update();
+                scheduleNeighborPrefetch(m_lastScrubDir);
+            } else if (kind == JobKind::Prefetch) {
+                // If the user already scrolled onto this prefetched frame while
+                // it was finishing, display it immediately.
+                if (m_scrubActive && frameCacheKey(rowKey, m_scrubPos) == frameCacheKey(rowKey, timestampSec)) {
+                    m_scrubLoading = false;
+                    m_pixmap = pm;
+                    updateLayoutAndPosition();
+                    update();
+                }
+            } else if (kind == JobKind::HighRes && !m_scrubActive) {
+                m_loadedHiResPx = qMax(pm.width(), pm.height());
                 m_pixmap = pm;
+                updateLayoutAndPosition();
+                update();
             }
-            updateLayoutAndPosition();
-            update();
         }
         return;
     }
@@ -576,7 +728,9 @@ void HoverPreviewPopup::onWorkFinished(quint64 token, const QString &rowKey, boo
             m_duration = durationSec;
             m_scrubPos = qBound(0.0, m_scrubPos, qMax(0.0, m_duration - 0.5));
         }
-        if (isScrub)
+        if (kind == JobKind::Prewarm && !resolvedSource.isEmpty())
+            scheduleNeighborPrefetch(1);
+        else if (kind == JobKind::Scrub)
             m_scrubLoading = false;
         update();
     }
@@ -587,24 +741,22 @@ QSize HoverPreviewPopup::computeCardSize() const
     QScreen *scr = QGuiApplication::screenAt(m_anchorGlobal.center());
     if (!scr)
         scr = QGuiApplication::primaryScreen();
-    int maxEdge = m_targetPx;
+    int maxW = m_targetPx;
+    int maxH = m_targetPx;
     if (scr) {
         const QRect avail = scr->availableGeometry();
-        maxEdge = qMin(maxEdge, qMin(int(avail.width() * 0.78), int(avail.height() * 0.82)) - 2 * kFramePad);
+        maxW = qMin(maxW, int(avail.width() * 0.86) - 2 * kFramePad);
+        maxH = qMin(maxH, int(avail.height() * 0.90) - 2 * kFramePad);
     }
-    maxEdge = qMax(140, maxEdge);
+    maxW = qMax(140, maxW);
+    maxH = qMax(140, maxH);
 
-    QSize imgSz(maxEdge, maxEdge * 9 / 16);
+    QSize imgSz(maxW, qMin(maxH, maxW * 9 / 16));
     if (!m_pixmap.isNull() && !m_pixmap.size().isEmpty()) {
-        imgSz = m_pixmap.size().scaled(maxEdge, maxEdge, Qt::KeepAspectRatio);
-        // If we currently only have a low-res 256px fallback thumbnail, still
-        // size the popup to the requested preview size so it looks full-sized
-        // while the hi-res frame arrives.
-        const int curMax = qMax(imgSz.width(), imgSz.height());
-        if (curMax > 0 && curMax < maxEdge) {
-            const qreal scale = qreal(maxEdge) / qreal(curMax);
-            imgSz = QSize(qRound(imgSz.width() * scale), qRound(imgSz.height() * scale));
-        }
+        // Scale up or down preserving aspect ratio to fill the requested box.
+        const QSize src = m_pixmap.size();
+        const qreal scale = qMin(qreal(maxW) / qreal(src.width()), qreal(maxH) / qreal(src.height()));
+        imgSz = QSize(qMax(1, qRound(src.width() * scale)), qMax(1, qRound(src.height() * scale)));
     }
     return QSize(imgSz.width() + 2 * kFramePad, imgSz.height() + 2 * kFramePad);
 }
@@ -673,7 +825,6 @@ void HoverPreviewPopup::paintEvent(QPaintEvent *)
         const int pillW = fm.horizontalAdvance(label) + 16;
         const int pillH = fm.height() + 8;
 
-        // Scrubber bar along the bottom edge of the video frame.
         const qreal barMargin = 10.0;
         const qreal barH = 4.0;
         const QRectF track(imgRect.left() + barMargin, imgRect.bottom() - barMargin - barH,
@@ -690,7 +841,6 @@ void HoverPreviewPopup::paintEvent(QPaintEvent *)
             p.drawRoundedRect(fill, 2, 2);
         }
 
-        // Timestamp pill above the right end of the scrub bar.
         const QRectF pill(track.right() - pillW, track.top() - pillH - 6, pillW, pillH);
         p.setBrush(QColor(0, 0, 0, m_scrubLoading ? 145 : 185));
         p.drawRoundedRect(pill, 5, 5);
