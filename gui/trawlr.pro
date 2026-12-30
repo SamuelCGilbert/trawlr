@@ -8,11 +8,11 @@ DEFINES += APP_VERSION=\\\"$$VERSION\\\"
 
 SOURCES += src/main.cpp src/client.cpp src/remotedownload.cpp src/resultstore.cpp src/resultsview.cpp src/mainwindow.cpp \
     src/instance.cpp src/shortcuts.cpp src/optionsdialog.cpp \
-    src/theme.cpp src/icons.cpp src/widgets.cpp \
+    src/theme.cpp src/icons.cpp src/widgets.cpp src/thumbnails.cpp \
     src/terminal.cpp src/fileops.cpp
 HEADERS += src/client.h src/remotedownload.h src/resultstore.h src/resultsview.h src/mainwindow.h src/rangeset.h \
     src/instance.h src/shortcuts.h src/globalhotkey.h src/optionsdialog.h src/windowactivation.h \
-    src/theme.h src/icons.h src/widgets.h \
+    src/theme.h src/icons.h src/widgets.h src/thumbnails.h \
     src/terminal.h src/fileops.h src/peercheck.h
 RESOURCES += resources.qrc
 
@@ -30,7 +30,7 @@ macx {
     # Draws the SVG window and tray icon (Linux has the icon theme for that).
     QT += svg
     SOURCES += src/globalhotkey_win.cpp src/windowactivation_win.cpp src/platform_win.cpp
-    LIBS += -luser32 -lshell32 -lole32 -ladvapi32 -lshlwapi
+    LIBS += -luser32 -lshell32 -lole32 -ladvapi32 -lshlwapi -lgdi32
     RC_ICONS = ../assets/app-icon.ico
     QMAKE_TARGET_PRODUCT = Trawlr
     QMAKE_TARGET_DESCRIPTION = Trawlr

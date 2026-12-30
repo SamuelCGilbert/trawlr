@@ -250,3 +250,8 @@ void Platform::setStartAtLogin(bool on)
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
         f.write(plist.toUtf8());
 }
+
+QImage Platform::nativeThumbnail(const QString &, int)
+{
+    return {};
+}

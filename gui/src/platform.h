@@ -2,6 +2,7 @@
 // where the index service listens, how paths are written, the file manager.
 #pragma once
 #include <QChar>
+#include <QImage>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -105,5 +106,10 @@ void openFullDiskAccessSettings();
 bool hasStartAtLogin();
 bool startsAtLogin();
 void setStartAtLogin(bool on);
+
+// Platform-native thumbnail extraction (Windows Shell IShellItemImageFactory,
+// Linux freedesktop cache / PDF helper). Safe to call from worker threads.
+// Never downloads/hydrates Windows cloud placeholders.
+QImage nativeThumbnail(const QString &path, int maxPx);
 
 } // namespace Platform

@@ -11,6 +11,7 @@
 #include <QHash>
 #include <QIcon>
 #include <QMimeDatabase>
+#include <QTimer>
 
 class QHeaderView;
 class QLineEdit;
@@ -26,6 +27,16 @@ public:
     const RangeSet &selection() const { return m_sel; }
     qint64 currentRow() const { return m_current; }
     int rowHeight() const { return m_rowH; }
+    int iconSize() const { return m_iconSize; }
+    static constexpr int kMaxZoomStep = 7;
+    int zoomStep() const { return m_zoomStep; }
+    void setZoomStep(int step);
+    void zoomIn() { setZoomStep(m_zoomStep + 1); }
+    void zoomOut() { setZoomStep(m_zoomStep - 1); }
+    void resetZoom() { setZoomStep(0); }
+    bool handleZoomWheel(QWheelEvent *e);
+    void setShowPreviews(bool on);
+    bool showPreviews() const { return m_showPreviews; }
     void selectAll();
     void selectOnly(qint64 row);
     // Plain words of the search, shown bold where they occur in a name.
@@ -60,11 +71,13 @@ signals:
     void textTyped(const QString &text);
     // The name editor was closed with a new name in it.
     void renameRequested(const Row &row, const QString &newName);
+    void zoomChanged(int step, int iconPx);
 
 protected:
     void paintEvent(QPaintEvent *e) override;
     void resizeEvent(QResizeEvent *e) override;
     void scrollContentsBy(int dx, int dy) override;
+    void wheelEvent(QWheelEvent *e) override;
     void mousePressEvent(QMouseEvent *e) override;
     void mouseMoveEvent(QMouseEvent *e) override;
     void mouseReleaseEvent(QMouseEvent *e) override;
@@ -96,6 +109,8 @@ private:
     void autoFit();
     void placeEditor();
     void finishEdit(bool commit);
+    void scheduleThumbnails();
+    void requestVisibleThumbnails();
 
     ResultStore *m_store;
     QHeaderView *m_header;
@@ -105,6 +120,12 @@ private:
     qint64 m_hover = -1;
     int m_rowH = 24;
     int m_iconSize = 16;
+    int m_zoomStep = 0;
+    int m_wheelAccum = 0;
+    bool m_showPreviews = true;
+    quint64 m_thumbGen = 0;
+    QTimer m_thumbTimer;
+    bool m_thumbRepaintPending = false;
     QStringList m_terms;
     bool m_paintingSelected = false;
     int m_emptyGlyph = -1;

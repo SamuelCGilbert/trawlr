@@ -11,8 +11,10 @@
 #include "resultsview.h"
 #include "shortcuts.h"
 #include "terminal.h"
+#include "thumbnails.h"
 
 #include <QAction>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QDesktopServices>
@@ -58,7 +60,9 @@ public:
     QJsonArray extraRows;
     QList<QJsonObject> downloads;
     QList<QJsonObject> streams;
+    QList<QJsonObject> thumbnails;
     QList<QJsonObject> deletes;
+    QByteArray thumbnailPng;
     // What the next "delete" replies; empty means it worked.
     QJsonObject deleteReply;
     // Sent in reply to "status" when not empty.
@@ -91,6 +95,14 @@ public:
                         const QJsonObject res = streamFails
                             ? QJsonObject{{"ok", false}, {"qid", op["qid"]}, {"error", "stream unavailable"}}
                             : QJsonObject{{"ok", true}, {"qid", op["qid"]}, {"url", streamUrl}, {"size", payload.size()}, {"mtime", 1735234020}};
+                        socket->write(QJsonDocument(res).toJson(QJsonDocument::Compact) + '\n');
+                        continue;
+                    }
+                    if (op["op"] == "thumbnail") {
+                        thumbnails.append(op);
+                        const QJsonObject res = thumbnailPng.isEmpty()
+                            ? QJsonObject{{"ok", false}, {"qid", op["qid"]}, {"error", "no preview"}}
+                            : QJsonObject{{"ok", true}, {"qid", op["qid"]}, {"mime", "image/png"}, {"data", QString::fromLatin1(thumbnailPng.toBase64())}};
                         socket->write(QJsonDocument(res).toJson(QJsonDocument::Compact) + '\n');
                         continue;
                     }
@@ -1750,6 +1762,97 @@ private slots:
         contextActions(view, openWithLabel);
         QTRY_COMPARE(openedWith.size(), 3);
         QTRY_VERIFY(win.statusBar()->currentMessage().contains(QStringLiteral("Could not open")));
+    }
+
+    void zoomWithCtrlWheelAndKeys()
+    {
+        QSettings().setValue("view/zoomStep", 0);
+        m_view->resetZoom();
+        const int baseRowH = m_view->rowHeight();
+        const int baseIcon = m_view->iconSize();
+        QCOMPARE(m_view->zoomStep(), 0);
+
+        // Ctrl+Wheel up zooms in and grows both preview size and row height.
+        QWheelEvent wheelUp(QPointF(20, 20), QPointF(20, 20), QPoint(), QPoint(0, 120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(m_view->viewport(), &wheelUp);
+        QCOMPARE(m_view->zoomStep(), 1);
+        QVERIFY(m_view->iconSize() > baseIcon);
+        QVERIFY(m_view->rowHeight() > baseRowH);
+
+        // Another notch zooms further.
+        QWheelEvent wheelUp2(QPointF(20, 20), QPointF(20, 20), QPoint(), QPoint(0, 240), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(m_view->viewport(), &wheelUp2);
+        QCOMPARE(m_view->zoomStep(), 3);
+        const int step3Icon = m_view->iconSize();
+
+        // Ctrl+Wheel down zooms back out one step.
+        QWheelEvent wheelDown(QPointF(20, 20), QPointF(20, 20), QPoint(), QPoint(0, -120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(m_view->viewport(), &wheelDown);
+        QCOMPARE(m_view->zoomStep(), 2);
+        QVERIFY(m_view->iconSize() < step3Icon);
+
+        // View menu Zoom In / Zoom Out / Reset Zoom (Ctrl+0) actions work.
+        QAction *zoomInAct = action(QStringLiteral("Zoom In"));
+        QAction *zoomOutAct = action(QStringLiteral("Zoom Out"));
+        QAction *resetAct = action(QStringLiteral("Reset Zoom"));
+        QVERIFY(zoomInAct && zoomOutAct && resetAct);
+        zoomInAct->trigger();
+        QCOMPARE(m_view->zoomStep(), 3);
+        zoomOutAct->trigger();
+        QCOMPARE(m_view->zoomStep(), 2);
+        resetAct->trigger();
+        QCOMPARE(m_view->zoomStep(), 0);
+        QCOMPARE(m_view->iconSize(), baseIcon);
+        QCOMPARE(m_view->rowHeight(), baseRowH);
+    }
+
+    void localAndRemoteThumbnails()
+    {
+        qputenv("TRAWLR_THUMB_CACHE_DIR", m_dir.filePath("thumbcache").toLocal8Bit());
+        ThumbnailCache::instance()->clearMemory();
+
+        // 1. Local PNG image generates a thumbnail asynchronously.
+        QImage sample(64, 48, QImage::Format_RGB32);
+        sample.fill(QColor(40, 180, 90));
+        const QString imgPath = tree() + QStringLiteral("/sample_thumb.png");
+        QVERIFY(sample.save(imgPath, "PNG"));
+        const QFileInfo fi(imgPath);
+        Row localRow;
+        localRow.name = fi.fileName();
+        localRow.dir = fi.absolutePath();
+        localRow.size = fi.size();
+        localRow.mtime = fi.lastModified().toSecsSinceEpoch();
+        QVERIFY(ThumbnailCache::isPreviewable(localRow));
+        ThumbnailCache::instance()->request(localRow, 1);
+        QTRY_VERIFY(!ThumbnailCache::instance()->lookup(localRow).isNull());
+        const QPixmap localPm = ThumbnailCache::instance()->lookup(localRow);
+        QCOMPARE(localPm.size(), QSize(64, 48));
+
+        // 2. Remote networked video thumbnail fetched via trawlrd op:"thumbnail".
+        QByteArray pngBytes;
+        {
+            QBuffer buf(&pngBytes);
+            QVERIFY(buf.open(QIODevice::WriteOnly));
+            QImage vidFrame(160, 90, QImage::Format_RGB32);
+            vidFrame.fill(QColor(200, 80, 40));
+            QVERIFY(vidFrame.save(&buf, "PNG"));
+        }
+        RemoteServer server;
+        server.thumbnailPng = pngBytes;
+        QVERIFY(server.start());
+
+        MainWindow win({});
+        win.show();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        const Row remoteRow = *store->cached(0);
+        QVERIFY(remoteRow.isRemote());
+        QVERIFY(ThumbnailCache::isPreviewable(remoteRow));
+        QTRY_VERIFY(!ThumbnailCache::instance()->lookup(remoteRow).isNull());
+        QCOMPARE(ThumbnailCache::instance()->lookup(remoteRow).size(), QSize(160, 90));
+        QVERIFY(!server.thumbnails.isEmpty());
+        QCOMPARE(server.thumbnails.first()["remote"].toString(), QStringLiteral("Nextcloud"));
+        QCOMPARE(server.thumbnails.first()["path"].toString(), QStringLiteral("Videos/clip.mp4"));
     }
 
     void cleanupTestCase()

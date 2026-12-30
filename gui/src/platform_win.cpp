@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <cstring>
 
 static std::function<bool(const QUrl &, const QString &)> g_streamTestHandler;
 static std::function<bool(const QString &)> g_openWithTestHandler;
@@ -394,4 +395,71 @@ void Platform::setStartAtLogin(bool on)
         run.setValue(QStringLiteral("Trawlr"), QStringLiteral("\"%1\" --background").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())));
     else
         run.remove(QStringLiteral("Trawlr"));
+}
+
+static QImage hbitmapToQImage(HBITMAP hbm)
+{
+    if (!hbm)
+        return {};
+    BITMAP bm = {};
+    if (GetObjectW(hbm, sizeof bm, &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+        return {};
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bm.bmWidth;
+    bi.bmiHeader.biHeight = -bm.bmHeight; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    QImage img(bm.bmWidth, bm.bmHeight, QImage::Format_ARGB32);
+    if (img.isNull())
+        return {};
+    HDC hdc = GetDC(nullptr);
+    const int lines = GetDIBits(hdc, hbm, 0, UINT(bm.bmHeight), img.bits(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    if (lines == 0)
+        return {};
+
+    // Many Windows thumbnail handlers (Media Foundation, JPEG, cfapi) produce
+    // 32-bit DIBs with alpha bytes all zero; treat those as opaque RGB32.
+    bool anyAlpha = false;
+    const int totalPixels = bm.bmWidth * bm.bmHeight;
+    const auto *px = reinterpret_cast<const quint32 *>(img.constBits());
+    for (int i = 0; i < totalPixels; ++i) {
+        if ((px[i] >> 24) != 0) {
+            anyAlpha = true;
+            break;
+        }
+    }
+    if (!anyAlpha)
+        img.reinterpretAsFormat(QImage::Format_RGB32);
+    return img;
+}
+
+QImage Platform::nativeThumbnail(const QString &path, int maxPx)
+{
+    if (path.isEmpty() || maxPx <= 0)
+        return {};
+    const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    QImage out;
+    IShellItemImageFactory *factory = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(native.c_str(), nullptr, IID_PPV_ARGS(&factory))) && factory) {
+        HBITMAP hbm = nullptr;
+        const SIZE sz = {maxPx, maxPx};
+        // SIIGBF_THUMBNAILONLY asks the shell (and cloud-file providers like
+        // Nextcloud/OneDrive cfapi) for an actual preview thumbnail without
+        // falling back to a generic file-type icon or hydrating cloud files.
+        if (SUCCEEDED(factory->GetImage(sz, SIIGBF_THUMBNAILONLY, &hbm)) && hbm) {
+            out = hbitmapToQImage(hbm);
+            DeleteObject(hbm);
+        }
+        factory->Release();
+    }
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    if (!out.isNull() && (out.width() > maxPx || out.height() > maxPx))
+        out = out.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    return out;
 }

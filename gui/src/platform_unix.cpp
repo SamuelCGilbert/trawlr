@@ -1,5 +1,6 @@
 #include "platform.h"
 
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
@@ -439,3 +440,59 @@ bool Platform::startsAtLogin()
 }
 
 void Platform::setStartAtLogin(bool) {}
+
+QImage Platform::nativeThumbnail(const QString &path, int maxPx)
+{
+    if (path.isEmpty() || maxPx <= 0)
+        return {};
+    const QFileInfo fi(path);
+    if (!fi.isFile())
+        return {};
+
+    // 1. Check freedesktop thumbnail cache (~/.cache/thumbnails/) for an
+    // instant hit when Dolphin/Nautilus already generated a preview.
+    const QByteArray uri = QUrl::fromLocalFile(fi.absoluteFilePath()).toEncoded();
+    const QString md5 = QString::fromLatin1(QCryptographicHash::hash(uri, QCryptographicHash::Md5).toHex());
+    const QString cacheBase = qEnvironmentVariable("XDG_CACHE_HOME", QDir::homePath() + QStringLiteral("/.cache"))
+        + QStringLiteral("/thumbnails/");
+    const qint64 mtime = fi.lastModified().toSecsSinceEpoch();
+    static const char *const kBuckets[] = {"x-large/", "large/", "normal/"};
+    for (const char *bucket : kBuckets) {
+        const QString thumbPath = cacheBase + QLatin1String(bucket) + md5 + QStringLiteral(".png");
+        if (!QFileInfo::exists(thumbPath))
+            continue;
+        QImage img(thumbPath);
+        if (img.isNull())
+            continue;
+        const QString cachedMtime = img.text(QStringLiteral("Thumb::MTime"));
+        if (!cachedMtime.isEmpty()) {
+            bool ok = false;
+            const qint64 tm = cachedMtime.toLongLong(&ok);
+            if (ok && std::abs(tm - mtime) > 2)
+                continue;
+        }
+        if (img.width() > maxPx || img.height() > maxPx)
+            img = img.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return img;
+    }
+
+    // 2. First-page PDF preview via pdftoppm when installed.
+    if (fi.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) {
+        static const QString pdftoppm = QStandardPaths::findExecutable(QStringLiteral("pdftoppm"));
+        if (!pdftoppm.isEmpty()) {
+            QProcess proc;
+            proc.start(pdftoppm, {QStringLiteral("-png"), QStringLiteral("-f"), QStringLiteral("1"),
+                                  QStringLiteral("-l"), QStringLiteral("1"), QStringLiteral("-singlefile"),
+                                  QStringLiteral("-scale-to"), QString::number(maxPx), path});
+            if (proc.waitForFinished(10000) && proc.exitCode() == 0) {
+                QImage img;
+                if (img.loadFromData(proc.readAllStandardOutput(), "PNG") && !img.isNull())
+                    return img;
+            } else if (proc.state() != QProcess::NotRunning) {
+                proc.kill();
+                proc.waitForFinished(1000);
+            }
+        }
+    }
+    return {};
+}

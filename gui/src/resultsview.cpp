@@ -2,11 +2,14 @@
 #include "icons.h"
 #include "remotedownload.h"
 #include "theme.h"
+#include "thumbnails.h"
 
 #include <QDir>
 #include <algorithm>
 #include <iterator>
 #include <QMouseEvent>
+#include <QPainterPath>
+#include <QWheelEvent>
 
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -146,6 +149,18 @@ ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollA
     m_folderIcon = QIcon::fromTheme(QStringLiteral("folder"), QIcon::fromTheme(QStringLiteral("inode-directory"), Icons::icon(Icons::Folder, Icons::Accent)));
     m_fileIcon = QIcon::fromTheme(QStringLiteral("unknown"), QIcon::fromTheme(QStringLiteral("text-x-generic"), Icons::icon(Icons::File, Icons::Dim)));
     m_home = QDir::homePath();
+    m_thumbTimer.setSingleShot(true);
+    m_thumbTimer.setInterval(40);
+    connect(&m_thumbTimer, &QTimer::timeout, this, &ResultsView::requestVisibleThumbnails);
+    connect(ThumbnailCache::instance(), &ThumbnailCache::thumbnailReady, this, [this] {
+        if (m_thumbRepaintPending)
+            return;
+        m_thumbRepaintPending = true;
+        QTimer::singleShot(16, this, [this] {
+            m_thumbRepaintPending = false;
+            viewport()->update();
+        });
+    });
     updateMetrics();
     connect(static_cast<ThemeNotifier *>(Theme::notifier()), &ThemeNotifier::changed, this, [this] {
         updateMetrics();
@@ -165,11 +180,13 @@ ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollA
         // A new result set: fit to it afresh once its rows arrive.
         std::fill(std::begin(m_fitSeen), std::end(m_fitSeen), 0);
         scheduleAutoFit();
+        scheduleThumbnails();
         viewport()->update();
         emit selectionChanged();
     });
     connect(store, &ResultStore::rowsLoaded, this, [this] {
         scheduleAutoFit();
+        scheduleThumbnails();
         viewport()->update();
     });
 
@@ -232,16 +249,112 @@ ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollA
             placeEditor();
         }
         scheduleAutoFit();
+        scheduleThumbnails();
         viewport()->update();
         emit selectionChanged();
     });
 }
 
+static constexpr int kZoomSizes[] = {0, 32, 48, 64, 96, 128, 192, 256};
+
 void ResultsView::updateMetrics()
 {
     const bool compact = Theme::compact();
-    m_iconSize = compact ? 16 : 20;
-    m_rowH = qMax(fontMetrics().height() + (compact ? 8 : 14), compact ? 26 : 34);
+    const int baseIcon = compact ? 16 : 20;
+    const int baseRowH = qMax(fontMetrics().height() + (compact ? 8 : 14), compact ? 26 : 34);
+    if (m_zoomStep <= 0) {
+        m_iconSize = baseIcon;
+        m_rowH = baseRowH;
+    } else {
+        m_iconSize = kZoomSizes[qBound(1, m_zoomStep, kMaxZoomStep)];
+        const int pad = m_iconSize >= 128 ? 16 : (m_iconSize >= 64 ? 12 : 10);
+        m_rowH = qMax(baseRowH, m_iconSize + pad);
+    }
+}
+
+void ResultsView::setZoomStep(int step)
+{
+    const int clamped = qBound(0, step, kMaxZoomStep);
+    if (clamped == m_zoomStep)
+        return;
+    const qint64 anchorRow = verticalScrollBar()->value();
+    m_zoomStep = clamped;
+    updateMetrics();
+    updateGeometries();
+    if (m_store->total() > 0)
+        verticalScrollBar()->setValue(qBound(0, int(anchorRow), verticalScrollBar()->maximum()));
+    m_fitSeen[ColName] = 0;
+    scheduleAutoFit();
+    scheduleThumbnails();
+    viewport()->update();
+    emit zoomChanged(m_zoomStep, m_iconSize);
+}
+
+void ResultsView::setShowPreviews(bool on)
+{
+    if (m_showPreviews == on)
+        return;
+    m_showPreviews = on;
+    if (on)
+        scheduleThumbnails();
+    viewport()->update();
+}
+
+void ResultsView::scheduleThumbnails()
+{
+    if (!m_showPreviews || m_store->total() == 0)
+        return;
+    if (!m_thumbTimer.isActive())
+        m_thumbTimer.start();
+}
+
+void ResultsView::requestVisibleThumbnails()
+{
+    if (!m_showPreviews || m_store->total() == 0)
+        return;
+    const qint64 total = m_store->total();
+    const qint64 top = verticalScrollBar()->value();
+    const qint64 end = qMin(total, top + visibleRows() + 4);
+    ThumbnailCache *cache = ThumbnailCache::instance();
+    const quint64 gen = ++m_thumbGen;
+    cache->setGeneration(gen);
+    // Queue bottom-to-top because ThumbnailCache pushes to the front (LIFO),
+    // so the topmost visible rows load first.
+    for (qint64 r = end - 1; r >= top; --r) {
+        if (const Row *row = m_store->cached(r))
+            cache->request(*row, gen);
+    }
+}
+
+bool ResultsView::handleZoomWheel(QWheelEvent *e)
+{
+    if (!(e->modifiers() & Qt::ControlModifier)) {
+        m_wheelAccum = 0;
+        return false;
+    }
+    const int delta = e->angleDelta().y() != 0 ? e->angleDelta().y() : e->angleDelta().x();
+    if (delta != 0) {
+        if ((delta > 0 && m_wheelAccum < 0) || (delta < 0 && m_wheelAccum > 0))
+            m_wheelAccum = 0;
+        m_wheelAccum += delta;
+        while (m_wheelAccum >= 120) {
+            zoomIn();
+            m_wheelAccum -= 120;
+        }
+        while (m_wheelAccum <= -120) {
+            zoomOut();
+            m_wheelAccum += 120;
+        }
+    }
+    e->accept();
+    return true;
+}
+
+void ResultsView::wheelEvent(QWheelEvent *e)
+{
+    if (handleZoomWheel(e))
+        return;
+    QAbstractScrollArea::wheelEvent(e);
 }
 
 void ResultsView::changeEvent(QEvent *e)
@@ -289,8 +402,10 @@ void ResultsView::resizeEvent(QResizeEvent *e)
 
 void ResultsView::scrollContentsBy(int, int dy)
 {
-    if (dy)
+    if (dy) {
         scheduleAutoFit();
+        scheduleThumbnails();
+    }
     m_header->setOffset(horizontalScrollBar()->value());
     m_hover = -1;
     placeEditor();
@@ -552,7 +667,39 @@ void ResultsView::paintRow(QPainter &p, qint64 r, const QRect &rect)
         switch (col) {
         case ColName: {
             const QRect iconRect(cell.left(), cell.top() + (cell.height() - m_iconSize) / 2, m_iconSize, m_iconSize);
-            iconFor(*row).paint(&p, iconRect, Qt::AlignCenter, row->gone ? QIcon::Disabled : QIcon::Normal);
+            QPixmap thumb;
+            if (m_showPreviews && ThumbnailCache::isPreviewable(*row)) {
+                thumb = ThumbnailCache::instance()->lookup(*row);
+                if (thumb.isNull())
+                    scheduleThumbnails();
+            }
+            if (!thumb.isNull()) {
+                const QSize fitted = thumb.size().scaled(iconRect.size(), Qt::KeepAspectRatio);
+                const QRectF dst(iconRect.x() + (iconRect.width() - fitted.width()) / 2.0,
+                                 iconRect.y() + (iconRect.height() - fitted.height()) / 2.0,
+                                 fitted.width(), fitted.height());
+                p.save();
+                p.setRenderHint(QPainter::Antialiasing, true);
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                if (row->gone)
+                    p.setOpacity(0.45);
+                if (m_iconSize >= 24) {
+                    const qreal radius = qBound(3.0, m_iconSize * 0.07, 7.0);
+                    QPainterPath clip;
+                    clip.addRoundedRect(dst, radius, radius);
+                    p.setClipPath(clip);
+                    p.drawPixmap(dst, thumb, QRectF(thumb.rect()));
+                    p.setClipping(false);
+                    p.setPen(QPen(c.divider, 1.0));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRoundedRect(dst.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+                } else {
+                    p.drawPixmap(dst, thumb, QRectF(thumb.rect()));
+                }
+                p.restore();
+            } else {
+                iconFor(*row).paint(&p, iconRect, Qt::AlignCenter, row->gone ? QIcon::Disabled : QIcon::Normal);
+            }
             cell.setLeft(cell.left() + m_iconSize + 10);
             if (r == m_editIndex && m_editor && m_editor->isVisible())
                 break; // the name editor covers it

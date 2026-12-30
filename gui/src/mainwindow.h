@@ -52,6 +52,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *e) override;
+    void wheelEvent(QWheelEvent *e) override;
     bool eventFilter(QObject *o, QEvent *e) override;
     bool event(QEvent *e) override;
 
@@ -135,6 +136,7 @@ private:
     bool m_noticeDismissed = false;
     QAction *m_showMenuBar = nullptr;
     QAction *m_autoFitColumns = nullptr;
+    QAction *m_showPreviews = nullptr;
 
     QAction *m_matchCase, *m_wholeWord, *m_matchPath, *m_regex;
     QActionGroup *m_filterGroup, *m_sortGroup, *m_themeGroup;

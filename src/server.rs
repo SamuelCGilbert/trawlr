@@ -147,8 +147,10 @@ struct Request {
     exclude: Vec<String>,
     deep: bool,
     rebuild: bool,
-    /// Remote source name for `op: "download"`, `"stream"` and `"delete"`.
+    /// Remote source name for `op: "download"`, `"stream"`, `"thumbnail"` and `"delete"`.
     remote: String,
+    /// Requested thumbnail edge length in pixels for `op: "thumbnail"`.
+    size: u32,
 }
 
 #[derive(Serialize)]
@@ -284,6 +286,7 @@ pub fn status(sh: &Shared) -> serde_json::Value {
         "events": sh.events.load(Ordering::Relaxed),
         "uptime_secs": sh.started.elapsed().as_secs(),
         "stream": true,
+        "thumbnail": true,
         })
     };
     // What is indexed and how it is watched differs per system.
@@ -404,6 +407,7 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                             "ms": t0.elapsed().as_secs_f64() * 1000.0,
                             "state": sh.state_name(),
                             "stream": true,
+                            "thumbnail": true,
                         })
                     }
                 }
@@ -476,6 +480,26 @@ pub fn session(sh: Arc<Shared>, input: impl Read, output: Box<dyn Write + Send>,
                 };
                 match sh.remotes.open_stream(&req.remote, rel_path, size_hint, mtime_hint) {
                     Ok(st) => json!({"ok": true, "qid": req.qid, "url": st.url, "size": st.size, "mtime": st.mtime}),
+                    Err(e) => json!({"ok": false, "qid": req.qid, "error": e}),
+                }
+            }
+            "thumbnail" => {
+                let rel_path = req.path.as_str().unwrap_or("");
+                let px = if req.size == 0 { 256 } else { req.size };
+                let size_hint = {
+                    let idx = sh.index.read();
+                    sh.remotes
+                        .by_name(&req.remote)
+                        .and_then(|r| remote::lookup_remote_meta(&idx, r.root_name.as_bytes(), rel_path))
+                        .map(|(s, _)| s)
+                };
+                match sh.remotes.fetch_thumbnail(&req.remote, rel_path, px, size_hint) {
+                    Ok(t) => json!({
+                        "ok": true,
+                        "qid": req.qid,
+                        "mime": t.mime,
+                        "data": remote::base64_encode(&t.bytes),
+                    }),
                     Err(e) => json!({"ok": false, "qid": req.qid, "error": e}),
                 }
             }
