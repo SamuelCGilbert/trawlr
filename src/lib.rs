@@ -14,6 +14,7 @@ pub mod config;
 pub mod db;
 pub mod index;
 pub mod peer;
+pub mod play;
 pub mod query;
 pub mod remote;
 pub mod server;

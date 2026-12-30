@@ -32,7 +32,7 @@ sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/trawlrd|' "$ROOT/usr/lib/systemd/user
 # Members of this group may search (see allowed_groups in the configuration).
 install -d "$ROOT/usr/lib/sysusers.d"
 echo 'g trawlr - -' > "$ROOT/usr/lib/sysusers.d/trawlr.conf"
-for f in io.trawlr.Trawlr io.trawlr.Trawlr-new-window io.trawlr.Trawlr-toggle; do
+for f in io.trawlr.Trawlr io.trawlr.Trawlr-new-window io.trawlr.Trawlr-toggle io.trawlr.Trawlr-play; do
     install -Dm644 "dist/$f.desktop" "$ROOT/usr/share/applications/$f.desktop"
 done
 install -Dm644 assets/app-icon.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/io.trawlr.Trawlr.svg"

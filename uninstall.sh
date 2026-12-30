@@ -21,7 +21,7 @@ if [ $MODE = user ]; then
     conf=${XDG_CONFIG_HOME:-$HOME/.config}
     rm -f "$HOME/.local/bin/trawlrd" "$HOME/.local/bin/trawlr" "$HOME/.local/bin/trawlr-gui" "$conf/systemd/user/trawlrd.service" \
         "$share/applications/io.trawlr.Trawlr.desktop" "$share/applications/io.trawlr.Trawlr-new-window.desktop" \
-        "$share/applications/io.trawlr.Trawlr-toggle.desktop" "$share/icons/hicolor/scalable/apps/io.trawlr.Trawlr.svg"
+        "$share/applications/io.trawlr.Trawlr-toggle.desktop" "$share/applications/io.trawlr.Trawlr-play.desktop" "$share/icons/hicolor/scalable/apps/io.trawlr.Trawlr.svg"
     systemctl --user daemon-reload 2>/dev/null || true
     [ $PURGE = 1 ] && rm -rf "$conf/trawlrd" "${XDG_CACHE_HOME:-$HOME/.cache}/trawlrd"
     echo "Removed the per-user install."
@@ -34,7 +34,7 @@ fi
 systemctl disable --now trawlrd 2>/dev/null || true
 rm -f /usr/local/bin/trawlrd /usr/local/bin/trawlr /usr/local/bin/trawlr /usr/local/bin/trawlr-gui /etc/systemd/system/trawlrd.service \
     /usr/local/share/applications/io.trawlr.Trawlr.desktop /usr/local/share/applications/io.trawlr.Trawlr-new-window.desktop \
-    /usr/local/share/applications/io.trawlr.Trawlr-toggle.desktop /usr/local/share/icons/hicolor/scalable/apps/io.trawlr.Trawlr.svg
+    /usr/local/share/applications/io.trawlr.Trawlr-toggle.desktop /usr/local/share/applications/io.trawlr.Trawlr-play.desktop /usr/local/share/icons/hicolor/scalable/apps/io.trawlr.Trawlr.svg
 systemctl daemon-reload
 if [ $PURGE = 1 ]; then
     rm -rf /etc/trawlrd /var/lib/trawlrd

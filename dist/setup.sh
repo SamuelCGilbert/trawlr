@@ -49,9 +49,9 @@ install -Dm755 "$SRC/target/release/trawlr" "$BIN/trawlr"
 if [ "$GUI" = 1 ]; then
     install -Dm755 "$SRC/gui/build/trawlr-gui" "$BIN/trawlr-gui"
     install -Dm644 "$SRC/assets/app-icon.svg" "$SHARE/icons/hicolor/scalable/apps/io.trawlr.Trawlr.svg"
-    for f in io.trawlr.Trawlr io.trawlr.Trawlr-new-window io.trawlr.Trawlr-toggle; do
+    for f in io.trawlr.Trawlr io.trawlr.Trawlr-new-window io.trawlr.Trawlr-toggle io.trawlr.Trawlr-play; do
         install -Dm644 "$SRC/dist/$f.desktop" "$SHARE/applications/$f.desktop"
-        sed -i -e "s|^Exec=trawlr-gui$|Exec=$BIN/trawlr-gui|" -e "s|^Exec=trawlr-gui |Exec=$BIN/trawlr-gui |" "$SHARE/applications/$f.desktop"
+        sed -i -e "s|^Exec=trawlr-gui$|Exec=$BIN/trawlr-gui|" -e "s|^Exec=trawlr-gui |Exec=$BIN/trawlr-gui |" -e "s|^Exec=trawlr --play |Exec=$BIN/trawlr --play |" "$SHARE/applications/$f.desktop"
     done
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$SHARE/applications" 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -qtf "$SHARE/icons/hicolor" 2>/dev/null || true
