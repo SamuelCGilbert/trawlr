@@ -111,6 +111,11 @@ private:
     void showSyntaxHelp();
     void updateFilterTips();
     void editFilterShortcut(const QString &canonical, const QString &label);
+    QToolButton *makeChip(QAction *action, const QString &label, const QString &key);
+    void rebuildCustomFilters();
+    void editCustomFilter(int id);
+    void deleteCustomFilter(int id);
+    void addFilterMenuItems(QMenu *menu);
     void showIndexStatus(const QJsonObject &s);
 
     Client *m_client;
@@ -126,6 +131,9 @@ private:
         QString label;     // "Video"
     };
     QList<Chip> m_chips;
+    QMenu *m_searchMenu = nullptr;
+    QAction *m_newFilter = nullptr;        // Search > New Filter..., after the filters
+    QList<QAction *> m_customActions;      // the user's own filters, in the Search menu
     BusyBar *m_busy;
     QLabel *m_countLabel;
     QLabel *m_timeLabel;

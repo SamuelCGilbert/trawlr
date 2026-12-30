@@ -49,6 +49,27 @@ QStringList parseExtensions(const QString &text);
 // Why `exts` cannot be used, or an empty string if they can.
 QString validateExtensions(const QStringList &exts);
 
+// Filters the user made (Search > New Filter), such as CAD files. They live
+// only in this user's settings. Each matches a list of extensions and is
+// picked by its own words, like the built-in kinds.
+struct CustomFilter {
+    int id = 0;               // stable; 0 for one not saved yet
+    QString name;             // "CAD", the chip's text
+    QStringList words;        // {"cad"}, without colons
+    QStringList exts;         // {"dwg", "step"}
+    QString key() const { return QStringLiteral("@%1").arg(id); } // the filter action's data
+};
+QList<CustomFilter> customFilters();
+// Saves `f`, adding it if its id is 0; returns its id.
+int saveCustomFilter(CustomFilter f);
+void removeCustomFilter(int id);
+// Why `f` cannot be saved, or an empty string if it can.
+QString validateCustom(const CustomFilter &f);
+
+// The term the chosen chip adds to the search: its built-in word, or an `ext:`
+// list for a changed or custom kind. `data` is the filter action's data.
+QString filterTerm(const QString &data);
+
 // `text` with each user word at the start of a term (or after another filter
 // word, as in `!vid:` or `case:vid:`) replaced by its built-in word, and each
 // kind whose extensions the user changed replaced by an `ext:` list. Quoted text
@@ -57,15 +78,25 @@ QString expand(const QString &text);
 
 } // namespace FilterAliases
 
-// Right-click a chip: the words and extensions of one kind filter.
+// Right-click a chip: the words and extensions of one kind filter, or the
+// name, words and extensions of a filter of the user's own.
 class FilterKindDialog : public QDialog {
     Q_OBJECT
 public:
+    // A built-in kind ("video:").
     FilterKindDialog(const QString &canonical, const QString &label, QWidget *parent = nullptr);
+    // A filter of the user's own; id 0 makes a new one.
+    explicit FilterKindDialog(const FilterAliases::CustomFilter &f, QWidget *parent = nullptr);
     void accept() override;
+    // After accept(): the custom filter's id.
+    int savedId() const { return m_custom.id; }
 
 private:
-    QString m_canonical;
+    void build(const QString &label);
+
+    QString m_canonical;            // empty for a custom filter
+    FilterAliases::CustomFilter m_custom;
+    QLineEdit *m_name = nullptr;
     QLineEdit *m_words;
     QPlainTextEdit *m_exts = nullptr;
     QLabel *m_error;

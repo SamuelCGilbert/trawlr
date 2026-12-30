@@ -357,6 +357,11 @@ void MainWindow::buildMenus()
     }
     m_filterGroup->actions().first()->setChecked(true);
     search->setToolTipsVisible(true);
+    m_searchMenu = search;
+    // Filters of the user's own go here, before New Filter (rebuildCustomFilters).
+    m_newFilter = search->addAction(tr("&New Filter..."));
+    reg(search, QStringLiteral("filter.new"), m_newFilter, QKeySequence());
+    connect(m_newFilter, &QAction::triggered, this, [this] { editCustomFilter(0); });
 
     QMenu *view = menuBar()->addMenu(tr("&View"));
     QMenu *sort = view->addMenu(tr("&Sort By"));
@@ -484,48 +489,135 @@ void MainWindow::buildChips()
         {tr("Audio"), "audio:"},         {tr("Video"), "video:"},    {tr("Archives"), "zip:"},  {tr("Programs"), "exe:"},
     };
     for (const auto &chip : chips) {
-        QAction *action = nullptr;
         for (QAction *a : m_filterGroup->actions())
-            if (a->data().toString() == chip.second)
-                action = a;
-        if (!action)
-            continue;
-        auto *b = new QToolButton(this);
-        b->setObjectName("chip");
-        b->setText(chip.first);
-        b->setCheckable(true);
-        b->setChecked(action->isChecked());
-        b->setFocusPolicy(Qt::NoFocus);
-        b->setCursor(Qt::PointingHandCursor);
-        connect(b, &QToolButton::clicked, action, [b, action] {
-            b->setChecked(true); // clicking the chosen chip again keeps it chosen
-            action->trigger();
-            if (!action->isChecked())
-                action->setChecked(true);
-        });
-        connect(action, &QAction::toggled, b, &QToolButton::setChecked);
-        if (!chip.second.isEmpty()) {
-            // Right-click to change the word that picks this kind from the box.
-            b->setContextMenuPolicy(Qt::CustomContextMenu);
-            const QString canonical = chip.second, label = chip.first;
-            connect(b, &QWidget::customContextMenuRequested, this, [this, b, canonical, label](const QPoint &pos) {
-                QMenu menu(this);
-                menu.addAction(FilterAliases::hasExtensions(canonical) ? tr("Edit Shortcut and Extensions...") : tr("Edit Shortcut..."), this, [this, canonical, label] { editFilterShortcut(canonical, label); });
-                QAction *reset = menu.addAction(tr("Reset to Defaults"), this, [this, canonical] {
-                    FilterAliases::setAliases(canonical, {});
-                    FilterAliases::setExtensions(canonical, FilterAliases::defaultExtensions(canonical));
-                    applySettingsToAll(false);
-                    runSearch();
-                });
-                reset->setEnabled(!FilterAliases::aliases(canonical).isEmpty() || FilterAliases::extensionsChanged(canonical));
-                menu.exec(b->mapToGlobal(pos));
-            });
-        }
-        m_chips.append({b, chip.second, chip.first});
-        m_chipRow->addWidget(b);
+            if (a->data().toString() == chip.second) {
+                m_chipRow->addWidget(makeChip(a, chip.first, chip.second));
+                break;
+            }
     }
     m_chipRow->addStretch(1);
+    rebuildCustomFilters();
+}
+
+QToolButton *MainWindow::makeChip(QAction *action, const QString &label, const QString &key)
+{
+    auto *b = new QToolButton(this);
+    b->setObjectName("chip");
+    b->setText(label);
+    b->setCheckable(true);
+    b->setChecked(action->isChecked());
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setCursor(Qt::PointingHandCursor);
+    connect(b, &QToolButton::clicked, action, [b, action] {
+        b->setChecked(true); // clicking the chosen chip again keeps it chosen
+        action->trigger();
+        if (!action->isChecked())
+            action->setChecked(true);
+    });
+    connect(action, &QAction::toggled, b, &QToolButton::setChecked);
+    // Right-click to change the filter, or to make one of your own.
+    b->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(b, &QWidget::customContextMenuRequested, this, [this, b, key, label](const QPoint &pos) {
+        QMenu menu(this);
+        if (key.startsWith(QLatin1Char('@'))) {
+            const int id = key.mid(1).toInt();
+            menu.addAction(tr("Edit Filter..."), this, [this, id] { editCustomFilter(id); });
+            menu.addAction(tr("Delete Filter"), this, [this, id] { deleteCustomFilter(id); });
+        } else if (!key.isEmpty()) {
+            menu.addAction(FilterAliases::hasExtensions(key) ? tr("Edit Shortcut and Extensions...") : tr("Edit Shortcut..."), this,
+                           [this, key, label] { editFilterShortcut(key, label); });
+            QAction *reset = menu.addAction(tr("Reset to Defaults"), this, [this, key] {
+                FilterAliases::setAliases(key, {});
+                FilterAliases::setExtensions(key, FilterAliases::defaultExtensions(key));
+                applySettingsToAll(false);
+                runSearch();
+            });
+            reset->setEnabled(!FilterAliases::aliases(key).isEmpty() || FilterAliases::extensionsChanged(key));
+        }
+        if (!menu.isEmpty())
+            menu.addSeparator();
+        menu.addAction(tr("New Filter..."), this, [this] { editCustomFilter(0); });
+        menu.exec(b->mapToGlobal(pos));
+    });
+    m_chips.append({b, key, label});
+    return b;
+}
+
+void MainWindow::rebuildCustomFilters()
+{
+    if (!m_newFilter)
+        return;
+    QAction *checked = m_filterGroup->checkedAction();
+    const QString checkedKey = checked ? checked->data().toString() : QString();
+    // Drop the old chips and menu entries.
+    for (int i = m_chips.size() - 1; i >= 0; --i)
+        if (m_chips[i].canonical.startsWith(QLatin1Char('@'))) {
+            // Later: this may run from the chip's own right-click menu.
+            m_chipRow->removeWidget(m_chips[i].button);
+            m_chips[i].button->hide();
+            m_chips[i].button->deleteLater();
+            m_chips.removeAt(i);
+        }
+    for (QAction *a : std::as_const(m_customActions)) {
+        m_filterGroup->removeAction(a);
+        m_searchMenu->removeAction(a);
+        a->deleteLater();
+    }
+    m_customActions.clear();
+
+    bool stillChecked = !checkedKey.startsWith(QLatin1Char('@'));
+    for (const FilterAliases::CustomFilter &f : FilterAliases::customFilters()) {
+        auto *a = new QAction(f.name, this);
+        a->setCheckable(true);
+        a->setData(f.key());
+        m_filterGroup->addAction(a);
+        m_searchMenu->insertAction(m_newFilter, a);
+        connect(a, &QAction::triggered, this, &MainWindow::runSearch);
+        m_customActions.append(a);
+        if (f.key() == checkedKey) {
+            a->setChecked(true);
+            stillChecked = true;
+        }
+        // Before the stretch at the end of the row.
+        m_chipRow->insertWidget(m_chipRow->count() - 1, makeChip(a, f.name, f.key()));
+    }
+    // The chosen filter was deleted: show everything again.
+    if (!stillChecked) {
+        m_filterGroup->actions().first()->setChecked(true);
+        runSearch();
+    }
     updateFilterTips();
+}
+
+void MainWindow::editCustomFilter(int id)
+{
+    FilterAliases::CustomFilter f;
+    for (const FilterAliases::CustomFilter &o : FilterAliases::customFilters())
+        if (o.id == id)
+            f = o;
+    FilterKindDialog dlg(f, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    applySettingsToAll(false);
+    // A new filter is chosen right away, so you see what it finds.
+    if (id == 0)
+        for (QAction *a : std::as_const(m_customActions))
+            if (a->data().toString() == QStringLiteral("@%1").arg(dlg.savedId()))
+                a->setChecked(true);
+    runSearch();
+}
+
+void MainWindow::deleteCustomFilter(int id)
+{
+    QString name;
+    for (const FilterAliases::CustomFilter &o : FilterAliases::customFilters())
+        if (o.id == id)
+            name = o.name;
+    if (QMessageBox::question(this, tr("Delete Filter"), tr("Delete your %1 filter?").arg(name)) != QMessageBox::Yes)
+        return;
+    FilterAliases::removeCustomFilter(id);
+    applySettingsToAll(false);
+    runSearch();
 }
 
 void MainWindow::updateFilterTips()
@@ -534,6 +626,17 @@ void MainWindow::updateFilterTips()
     auto tip = [](const QString &canonical) {
         if (canonical.isEmpty())
             return tr("Show every kind of item");
+        if (canonical.startsWith(QLatin1Char('@'))) {
+            for (const FilterAliases::CustomFilter &f : FilterAliases::customFilters())
+                if (f.key() == canonical) {
+                    QStringList words;
+                    for (const QString &w : f.words)
+                        words << w + QLatin1Char(':');
+                    return tr("Shortcut: type %1 anywhere in the search").arg(words.join(tr(" or "))) + QLatin1Char('\n')
+                        + tr("Matches %n extension(s)", nullptr, f.exts.size());
+                }
+            return QString();
+        }
         QStringList words;
         for (const QString &w : FilterAliases::aliases(canonical))
             words << w + QLatin1Char(':');
@@ -545,7 +648,9 @@ void MainWindow::updateFilterTips()
         return t;
     };
     for (const Chip &c : std::as_const(m_chips))
-        c.button->setToolTip(c.canonical.isEmpty() ? tip(c.canonical) : tip(c.canonical) + QLatin1Char('\n') + tr("Right-click to change the shortcut or extensions"));
+        c.button->setToolTip(tip(c.canonical) + QLatin1Char('\n')
+                             + (c.canonical.isEmpty() ? tr("Right-click to make a filter of your own")
+                                                      : tr("Right-click to change it or make a filter of your own")));
     for (QAction *a : m_filterGroup->actions())
         a->setToolTip(tip(a->data().toString()));
 }
@@ -576,7 +681,7 @@ void MainWindow::applyShortcuts()
 void MainWindow::applySettings(bool searchSwitches)
 {
     applyShortcuts();
-    updateFilterTips();
+    rebuildCustomFilters();
     const QString theme = OptionsDialog::theme();
     for (QAction *a : m_themeGroup->actions())
         a->setChecked(a->data().toString() == theme);
@@ -861,10 +966,10 @@ void MainWindow::runSearch()
         // In regex mode the whole box is one pattern, so the filter is added
         // as its own term and the pattern as an explicit `regex:` term.
         if (p.regex && !text.trimmed().isEmpty()) {
-            p.text = FilterAliases::expand(filter) + QStringLiteral(" regex:\"") + text + QLatin1Char('"');
+            p.text = FilterAliases::filterTerm(filter) + QStringLiteral(" regex:\"") + text + QLatin1Char('"');
             p.regex = false;
         } else {
-            p.text = FilterAliases::expand(filter) + QLatin1Char(' ') + text;
+            p.text = FilterAliases::filterTerm(filter) + QLatin1Char(' ') + text;
         }
     } else {
         p.text = text;

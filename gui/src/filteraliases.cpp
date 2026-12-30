@@ -76,14 +76,49 @@ QString extKey(const QString &canonical)
     return QStringLiteral("filterExtensions/") + bare(canonical);
 }
 
-// Every user word, lower case, mapped to its built-in word (no colon).
+// Every user word, lower case, mapped to who owns it: a built-in kind ("video")
+// or a custom filter ("@3").
 QHash<QString, QString> table()
 {
     QHash<QString, QString> t;
     for (const QString &k : kinds())
         for (const QString &w : FilterAliases::aliases(k))
             t.insert(w.toLower(), k);
+    for (const FilterAliases::CustomFilter &f : FilterAliases::customFilters())
+        for (const QString &w : f.words)
+            t.insert(w.toLower(), f.key());
     return t;
+}
+
+// How an owner from table() reads in a message.
+QString ownerName(const QString &owner)
+{
+    if (!owner.startsWith(QLatin1Char('@')))
+        return owner + QLatin1Char(':');
+    for (const FilterAliases::CustomFilter &f : FilterAliases::customFilters())
+        if (f.key() == owner)
+            return QCoreApplication::translate("FilterAliases", "your %1 filter").arg(f.name);
+    return owner;
+}
+
+// Why `words` cannot belong to `self` (a kind or "@3"), or an empty string.
+QString checkWords(const QString &self, const QStringList &words)
+{
+    const QHash<QString, QString> taken = table();
+    for (const QString &w : words) {
+        for (const QChar c : w)
+            if (!c.isLetterOrNumber())
+                return QCoreApplication::translate("FilterAliases", "\"%1\" can only use letters and digits.").arg(w);
+        const QString lw = w.toLower();
+        if (lw == self)
+            continue; // the built-in word, written out: harmless
+        if (reserved().contains(lw))
+            return QCoreApplication::translate("FilterAliases", "\"%1:\" already means something else in a search.").arg(w);
+        const QString owner = taken.value(lw);
+        if (!owner.isEmpty() && owner != self)
+            return QCoreApplication::translate("FilterAliases", "\"%1:\" is already the shortcut for %2.").arg(w, ownerName(owner));
+    }
+    return QString();
 }
 
 } // namespace
@@ -116,22 +151,7 @@ QStringList FilterAliases::parse(const QString &text)
 
 QString FilterAliases::validate(const QString &canonical, const QStringList &words)
 {
-    const QString self = bare(canonical);
-    const QHash<QString, QString> taken = table();
-    for (const QString &w : words) {
-        for (const QChar c : w)
-            if (!c.isLetterOrNumber())
-                return QCoreApplication::translate("FilterAliases", "\"%1\" can only use letters and digits.").arg(w);
-        const QString lw = w.toLower();
-        if (lw == self)
-            continue; // the built-in word, written out: harmless
-        if (reserved().contains(lw))
-            return QCoreApplication::translate("FilterAliases", "\"%1:\" already means something else in a search.").arg(w);
-        const QString owner = taken.value(lw);
-        if (!owner.isEmpty() && owner != self)
-            return QCoreApplication::translate("FilterAliases", "\"%1:\" is already the shortcut for %2:.").arg(w, owner);
-    }
-    return QString();
+    return checkWords(bare(canonical), words);
 }
 
 bool FilterAliases::hasExtensions(const QString &canonical)
@@ -195,6 +215,97 @@ QString FilterAliases::validateExtensions(const QStringList &exts)
             if (!c.isLetterOrNumber() && c != QLatin1Char('_') && c != QLatin1Char('-') && c != QLatin1Char('+'))
                 return QCoreApplication::translate("FilterAliases", "\"%1\" is not an extension: use letters and digits, such as mkv.").arg(e);
     return QString();
+}
+
+QList<FilterAliases::CustomFilter> FilterAliases::customFilters()
+{
+    QSettings s;
+    QList<CustomFilter> out;
+    const int n = s.beginReadArray(QStringLiteral("customFilters"));
+    for (int i = 0; i < n; ++i) {
+        s.setArrayIndex(i);
+        CustomFilter f;
+        f.id = s.value(QStringLiteral("id")).toInt();
+        f.name = s.value(QStringLiteral("name")).toString();
+        f.words = parse(s.value(QStringLiteral("words")).toString());
+        f.exts = parseExtensions(s.value(QStringLiteral("extensions")).toString());
+        if (f.id > 0 && !f.name.isEmpty() && !f.exts.isEmpty())
+            out << f;
+    }
+    s.endArray();
+    return out;
+}
+
+static void writeCustomFilters(const QList<FilterAliases::CustomFilter> &list)
+{
+    QSettings s;
+    s.remove(QStringLiteral("customFilters"));
+    s.beginWriteArray(QStringLiteral("customFilters"), list.size());
+    for (int i = 0; i < list.size(); ++i) {
+        s.setArrayIndex(i);
+        s.setValue(QStringLiteral("id"), list[i].id);
+        s.setValue(QStringLiteral("name"), list[i].name);
+        s.setValue(QStringLiteral("words"), list[i].words.join(QStringLiteral(", ")));
+        s.setValue(QStringLiteral("extensions"), list[i].exts.join(QLatin1Char(';')));
+    }
+    s.endArray();
+}
+
+int FilterAliases::saveCustomFilter(CustomFilter f)
+{
+    QList<CustomFilter> list = customFilters();
+    if (f.id <= 0) {
+        int next = 1;
+        for (const CustomFilter &o : list)
+            next = qMax(next, o.id + 1);
+        f.id = next;
+        list << f;
+    } else {
+        bool found = false;
+        for (CustomFilter &o : list)
+            if (o.id == f.id) {
+                o = f;
+                found = true;
+            }
+        if (!found)
+            list << f;
+    }
+    writeCustomFilters(list);
+    return f.id;
+}
+
+void FilterAliases::removeCustomFilter(int id)
+{
+    QList<CustomFilter> list = customFilters();
+    list.removeIf([id](const CustomFilter &f) { return f.id == id; });
+    writeCustomFilters(list);
+}
+
+QString FilterAliases::validateCustom(const CustomFilter &f)
+{
+    const QString name = f.name.trimmed();
+    if (name.isEmpty())
+        return QCoreApplication::translate("FilterAliases", "Give the filter a name.");
+    for (const CustomFilter &o : customFilters())
+        if (o.id != f.id && o.name.compare(name, Qt::CaseInsensitive) == 0)
+            return QCoreApplication::translate("FilterAliases", "You already have a filter called %1.").arg(o.name);
+    if (f.words.isEmpty())
+        return QCoreApplication::translate("FilterAliases", "Give at least one search shortcut, such as %1.").arg(name.toLower().remove(QLatin1Char(' ')));
+    const QString problem = checkWords(f.key(), f.words);
+    if (!problem.isEmpty())
+        return problem;
+    return validateExtensions(f.exts);
+}
+
+QString FilterAliases::filterTerm(const QString &data)
+{
+    if (data.startsWith(QLatin1Char('@'))) {
+        for (const CustomFilter &f : customFilters())
+            if (f.key() == data)
+                return QStringLiteral("ext:") + f.exts.join(QLatin1Char(';'));
+        return QString();
+    }
+    return data.isEmpty() ? data : expand(data);
 }
 
 namespace {
@@ -270,6 +381,11 @@ QString FilterAliases::expand(const QString &text)
             t.extsOf.insert(k, extensions(k).join(QLatin1Char(';')));
         }
     }
+    for (const CustomFilter &f : customFilters()) {
+        for (const QString &w : f.words)
+            t.kindOf.insert(w.toLower(), f.key());
+        t.extsOf.insert(f.key(), f.exts.join(QLatin1Char(';')));
+    }
     if (t.kindOf.isEmpty())
         return text;
     QString out;
@@ -292,7 +408,19 @@ QString FilterAliases::expand(const QString &text)
 FilterKindDialog::FilterKindDialog(const QString &canonical, const QString &label, QWidget *parent)
     : QDialog(parent), m_canonical(canonical)
 {
-    setWindowTitle(tr("%1 Filter").arg(label));
+    build(label);
+}
+
+FilterKindDialog::FilterKindDialog(const FilterAliases::CustomFilter &f, QWidget *parent)
+    : QDialog(parent), m_custom(f)
+{
+    build(f.name);
+}
+
+void FilterKindDialog::build(const QString &label)
+{
+    const bool custom = m_canonical.isEmpty();
+    setWindowTitle(custom && m_custom.id == 0 ? tr("New Filter") : tr("%1 Filter").arg(label));
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(18, 16, 18, 16);
     layout->setSpacing(12);
@@ -300,30 +428,60 @@ FilterKindDialog::FilterKindDialog(const QString &canonical, const QString &labe
     auto *form = new QFormLayout;
     form->setSpacing(8);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    QString words = FilterAliases::aliases(canonical).join(QStringLiteral(", "));
-    m_words = new QLineEdit(words.isEmpty() ? bare(canonical) : words, this);
-    m_words->setPlaceholderText(bare(canonical));
-    form->addRow(tr("Search &shortcut:"), m_words);
-    auto *wordsHelp = new QLabel(tr("Type it with a colon anywhere in the search. Separate several "
-                                    "with commas. The built-in %1 always works too.").arg(canonical), this);
-    wordsHelp->setWordWrap(true);
-    wordsHelp->setForegroundRole(QPalette::PlaceholderText);
-    form->addRow(QString(), wordsHelp);
+    auto addHelp = [this, form](const QString &text) {
+        auto *help = new QLabel(text, this);
+        help->setWordWrap(true);
+        help->setForegroundRole(QPalette::PlaceholderText);
+        form->addRow(QString(), help);
+    };
 
-    if (FilterAliases::hasExtensions(canonical)) {
-        m_exts = new QPlainTextEdit(FilterAliases::extensions(canonical).join(QStringLiteral(", ")), this);
+    if (custom) {
+        m_name = new QLineEdit(m_custom.name, this);
+        m_name->setPlaceholderText(tr("CAD"));
+        form->addRow(tr("&Name:"), m_name);
+        addHelp(tr("Shown as a chip next to the built-in filters. Only you see it."));
+        m_words = new QLineEdit(m_custom.words.join(QStringLiteral(", ")), this);
+        m_words->setPlaceholderText(tr("cad"));
+        form->addRow(tr("Search &shortcut:"), m_words);
+        addHelp(tr("Type it with a colon anywhere in the search. Separate several with commas."));
+        // Suggest the shortcut from the name until the user types one.
+        if (m_custom.words.isEmpty())
+            connect(m_name, &QLineEdit::textEdited, this, [this](const QString &name) {
+                if (!m_words->isModified()) {
+                    QString w;
+                    for (const QChar c : name)
+                        if (c.isLetterOrNumber())
+                            w += c.toLower();
+                    m_words->setText(w);
+                }
+            });
+    } else {
+        const QString words = FilterAliases::aliases(m_canonical).join(QStringLiteral(", "));
+        m_words = new QLineEdit(words.isEmpty() ? bare(m_canonical) : words, this);
+        m_words->setPlaceholderText(bare(m_canonical));
+        form->addRow(tr("Search &shortcut:"), m_words);
+        addHelp(tr("Type it with a colon anywhere in the search. Separate several "
+                   "with commas. The built-in %1 always works too.").arg(m_canonical));
+    }
+
+    if (custom || FilterAliases::hasExtensions(m_canonical)) {
+        m_exts = new QPlainTextEdit(this);
+        m_exts->setPlainText((custom ? m_custom.exts : FilterAliases::extensions(m_canonical)).join(QStringLiteral(", ")));
+        m_exts->setPlaceholderText(tr("dwg, dxf, step, stp, stl"));
         m_exts->setTabChangesFocus(true);
         m_exts->setMinimumHeight(fontMetrics().lineSpacing() * 5);
         form->addRow(tr("&Extensions:"), m_exts);
-        auto *reset = new QPushButton(tr("Reset to Defaults"), this);
-        reset->setAutoDefault(false);
-        connect(reset, &QPushButton::clicked, this, [this] {
-            m_exts->setPlainText(FilterAliases::defaultExtensions(m_canonical).join(QStringLiteral(", ")));
-        });
-        auto *row = new QHBoxLayout;
-        row->addWidget(reset);
-        row->addStretch(1);
-        form->addRow(QString(), row);
+        if (!custom) {
+            auto *reset = new QPushButton(tr("Reset to Defaults"), this);
+            reset->setAutoDefault(false);
+            connect(reset, &QPushButton::clicked, this, [this] {
+                m_exts->setPlainText(FilterAliases::defaultExtensions(m_canonical).join(QStringLiteral(", ")));
+            });
+            auto *row = new QHBoxLayout;
+            row->addWidget(reset);
+            row->addStretch(1);
+            form->addRow(QString(), row);
+        }
     }
     layout->addLayout(form, 1);
 
@@ -343,21 +501,34 @@ FilterKindDialog::FilterKindDialog(const QString &canonical, const QString &labe
 void FilterKindDialog::accept()
 {
     const QStringList words = FilterAliases::parse(m_words->text());
-    QString problem = FilterAliases::validate(m_canonical, words);
-    QStringList exts;
-    if (problem.isEmpty() && m_exts) {
-        exts = FilterAliases::parseExtensions(m_exts->toPlainText());
-        problem = FilterAliases::validateExtensions(exts);
+    const QStringList exts = m_exts ? FilterAliases::parseExtensions(m_exts->toPlainText()) : QStringList();
+    QString problem;
+    if (m_canonical.isEmpty()) {
+        FilterAliases::CustomFilter f = m_custom;
+        f.name = m_name->text().trimmed();
+        f.words = words;
+        f.exts = exts;
+        problem = FilterAliases::validateCustom(f);
+        if (problem.isEmpty()) {
+            m_custom = f;
+            m_custom.id = FilterAliases::saveCustomFilter(f);
+        }
+    } else {
+        problem = FilterAliases::validate(m_canonical, words);
+        if (problem.isEmpty() && m_exts)
+            problem = FilterAliases::validateExtensions(exts);
+        if (problem.isEmpty()) {
+            // Only the built-in word is the same as none of the user's own.
+            const bool builtinOnly = words.isEmpty() || (words.size() == 1 && words.first().compare(bare(m_canonical), Qt::CaseInsensitive) == 0);
+            FilterAliases::setAliases(m_canonical, builtinOnly ? QStringList() : words);
+            if (m_exts)
+                FilterAliases::setExtensions(m_canonical, exts);
+        }
     }
     if (!problem.isEmpty()) {
         m_error->setText(problem);
         m_error->show();
         return;
     }
-    // Only the built-in word is the same as none of the user's own.
-    const bool builtinOnly = words.isEmpty() || (words.size() == 1 && words.first().compare(bare(m_canonical), Qt::CaseInsensitive) == 0);
-    FilterAliases::setAliases(m_canonical, builtinOnly ? QStringList() : words);
-    if (m_exts)
-        FilterAliases::setExtensions(m_canonical, exts);
     QDialog::accept();
 }

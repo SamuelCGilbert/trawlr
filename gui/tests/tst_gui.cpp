@@ -364,6 +364,53 @@ private slots:
         QCOMPARE(FilterAliases::expand("audio:"), QStringLiteral("audio:"));
         QVERIFY(!FilterAliases::hasExtensions("folder:"));
 
+        // Filters of the user's own: a chip and menu entry, words, extensions.
+        FilterAliases::CustomFilter cad;
+        cad.name = "Code";
+        cad.words = {"code", "src"};
+        cad.exts = {"rs", "txt"};
+        QVERIFY(FilterAliases::validateCustom(cad).isEmpty());
+        FilterAliases::CustomFilter bad = cad;
+        bad.words = {"video"};
+        QVERIFY(!FilterAliases::validateCustom(bad).isEmpty()); // a built-in word
+        bad.words = {"x"};
+        bad.name = "";
+        QVERIFY(!FilterAliases::validateCustom(bad).isEmpty());
+        const int id = FilterAliases::saveCustomFilter(cad);
+        QVERIFY(id > 0);
+        cad.id = id;
+        bad = cad;
+        bad.id = 0;
+        QVERIFY(!FilterAliases::validateCustom(bad).isEmpty()); // same name and words
+        QVERIFY(!FilterAliases::validate("doc:", {"src"}).isEmpty()); // taken by Code
+        QCOMPARE(FilterAliases::expand("x src:"), QStringLiteral("x ext:rs;txt"));
+        MainWindow::applySettingsToAll(false);
+        QToolButton *codeChip = nullptr;
+        auto findCode = [&] {
+            for (QToolButton *b : m_win->findChildren<QToolButton *>("chip"))
+                if (b->text() == "Code" && b->isVisible())
+                    codeChip = b;
+            return codeChip != nullptr;
+        };
+        QTRY_VERIFY(findCode());
+        QVERIFY2(codeChip->toolTip().contains("code: or src:"), qPrintable(codeChip->toolTip()));
+        m_search->setText("");
+        QTRY_COMPARE(status(), QStringLiteral("8 items"));
+        codeChip->click();
+        QTRY_COMPARE(status(), QStringLiteral("3 items")); // Alpha.rs, gamma.rs, beta.txt
+        action("All")->trigger();
+        m_search->setText("gam code:");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QTRY_COMPARE(nameAt(0), QStringLiteral("gamma.rs"));
+        // Deleting the chosen filter goes back to All.
+        codeChip->click();
+        QTRY_VERIFY(action("Code")->isChecked());
+        FilterAliases::removeCustomFilter(id);
+        MainWindow::applySettingsToAll(false);
+        QTRY_VERIFY(action("All")->isChecked());
+        QTRY_VERIFY(!action("Code"));
+        QCOMPARE(FilterAliases::expand("code:"), QStringLiteral("code:"));
+
         // The edit dialog lays out with room for its buttons.
         {
             FilterKindDialog dlg("video:", "Video", m_win);
@@ -375,6 +422,17 @@ private slots:
             }
             if (qEnvironmentVariableIsSet("TRAWLR_TEST_SHOTS"))
                 dlg.grab().save(qEnvironmentVariable("TRAWLR_TEST_SHOTS") + "/filter-dialog.png");
+        }
+        {
+            FilterKindDialog dlg(FilterAliases::CustomFilter(), m_win);
+            dlg.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+            for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+                const QRect r(b->mapTo(&dlg, QPoint(0, 0)), b->size());
+                QVERIFY2(dlg.rect().adjusted(4, 4, -4, -4).contains(r), qPrintable(b->text()));
+            }
+            if (qEnvironmentVariableIsSet("TRAWLR_TEST_SHOTS"))
+                dlg.grab().save(qEnvironmentVariable("TRAWLR_TEST_SHOTS") + "/new-filter-dialog.png");
         }
         m_win->activateWindow();
         QVERIFY(QTest::qWaitForWindowActive(m_win));
