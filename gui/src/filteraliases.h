@@ -1,12 +1,18 @@
 #pragma once
+#include <QDialog>
 #include <QString>
 #include <QStringList>
 
-// The words that pick a kind filter from the search box, such as `video:`.
-// Each kind filter (the chips and Search menu entries) has its built-in word,
-// which the service understands and which always works, plus any words the
-// user adds (right-click a chip). The window rewrites the user's words to the
-// built-in one before it sends the search, so the service never needs them.
+class QLineEdit;
+class QPlainTextEdit;
+class QLabel;
+
+// The kind filters (the chips and Search menu entries, such as `video:`) as the
+// user has set them up. Each has its built-in word, which the service
+// understands and which always works, plus any words the user adds; and, except
+// for folders, the file extensions it matches, which the user may change.
+// The window rewrites the user's words and changed extension lists into terms
+// the service already reads before it sends the search.
 namespace FilterAliases {
 
 // The user's words for the built-in `canonical` word ("video:"), without the
@@ -16,10 +22,6 @@ QStringList aliases(const QString &canonical);
 // Saves the user's words for `canonical`; an empty list removes them.
 void setAliases(const QString &canonical, const QStringList &words);
 
-// The word to show for `canonical`: the user's first word, else the built-in one
-// (both with the colon).
-QString primary(const QString &canonical);
-
 // Why `words` cannot be used for `canonical`, or an empty string if they can.
 // A word must be letters or digits and must not already mean something else.
 QString validate(const QString &canonical, const QStringList &words);
@@ -27,9 +29,44 @@ QString validate(const QString &canonical, const QStringList &words);
 // "vid, movie:" -> {"vid", "movie"}: splits on commas and spaces, drops colons.
 QStringList parse(const QString &text);
 
+// Whether the kind matches by extension (every kind but folders), so the user can
+// change the list.
+bool hasExtensions(const QString &canonical);
+
+// The extensions the service matches for `canonical`, lower case without dots.
+QStringList defaultExtensions(const QString &canonical);
+
+// The extensions the kind matches now: the user's list if set, else the default.
+QStringList extensions(const QString &canonical);
+bool extensionsChanged(const QString &canonical);
+
+// Saves the extensions for `canonical`; the default list removes the change.
+void setExtensions(const QString &canonical, const QStringList &exts);
+
+// ".MP4, mkv;webm" -> {"mp4", "mkv", "webm"}.
+QStringList parseExtensions(const QString &text);
+
+// Why `exts` cannot be used, or an empty string if they can.
+QString validateExtensions(const QStringList &exts);
+
 // `text` with each user word at the start of a term (or after another filter
-// word, as in `!vid:` or `case:vid:`) replaced by its built-in word. Quoted
-// text is left alone.
+// word, as in `!vid:` or `case:vid:`) replaced by its built-in word, and each
+// kind whose extensions the user changed replaced by an `ext:` list. Quoted text
+// and `regex:` patterns are left alone.
 QString expand(const QString &text);
 
 } // namespace FilterAliases
+
+// Right-click a chip: the words and extensions of one kind filter.
+class FilterKindDialog : public QDialog {
+    Q_OBJECT
+public:
+    FilterKindDialog(const QString &canonical, const QString &label, QWidget *parent = nullptr);
+    void accept() override;
+
+private:
+    QString m_canonical;
+    QLineEdit *m_words;
+    QPlainTextEdit *m_exts = nullptr;
+    QLabel *m_error;
+};

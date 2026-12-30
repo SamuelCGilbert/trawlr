@@ -30,6 +30,7 @@
 #include <QProgressBar>
 #include <QSpinBox>
 #include <QToolButton>
+#include <QPushButton>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -312,7 +313,6 @@ private slots:
         // A word of the user's own picks the same filter.
         QVERIFY(FilterAliases::validate("doc:", {"docs", "papers"}).isEmpty());
         FilterAliases::setAliases("doc:", {"docs", "papers"});
-        QCOMPARE(FilterAliases::primary("doc:"), QStringLiteral("docs:"));
         QCOMPARE(FilterAliases::expand("alpha Papers: !docs:x \"docs:\" ext:docs:"),
                  QStringLiteral("alpha doc: !doc:x \"docs:\" ext:docs:"));
         QCOMPARE(FilterAliases::expand("case:docs: regex:a|docs:"), QStringLiteral("case:doc: regex:a|docs:"));
@@ -339,6 +339,46 @@ private slots:
 
         FilterAliases::setAliases("doc:", {});
         QCOMPARE(FilterAliases::expand("papers:"), QStringLiteral("papers:"));
+
+        // Changed extensions: the kind becomes an `ext:` list, and text in the
+        // same term stays a search, grouped so `!` still covers both.
+        QCOMPARE(FilterAliases::parseExtensions(".MP3, txt;*.rs  rs"), QStringList({"mp3", "txt", "rs"}));
+        QVERIFY(!FilterAliases::validateExtensions({}).isEmpty());
+        QVERIFY(!FilterAliases::validateExtensions({"m p4/"}).isEmpty());
+        FilterAliases::setExtensions("audio:", {"mp3", "rs"});
+        QVERIFY(FilterAliases::extensionsChanged("audio:"));
+        QCOMPARE(FilterAliases::expand("x audio:"), QStringLiteral("x ext:mp3;rs"));
+        QCOMPARE(FilterAliases::expand("!case:audio:gam"), QStringLiteral("!<case:ext:mp3;rs case:gam>"));
+        m_search->setText("audio:");
+        QTRY_COMPARE(status(), QStringLiteral("3 items"));
+        m_search->setText("audio: !gam");
+        QTRY_COMPARE(status(), QStringLiteral("2 items"));
+        // The chip uses the changed list too.
+        action("Audio")->trigger();
+        m_search->setText("alpha");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QTRY_COMPARE(nameAt(0), QStringLiteral("Alpha.rs"));
+        action("All")->trigger();
+        FilterAliases::setExtensions("audio:", FilterAliases::defaultExtensions("audio:"));
+        QVERIFY(!FilterAliases::extensionsChanged("audio:"));
+        QCOMPARE(FilterAliases::expand("audio:"), QStringLiteral("audio:"));
+        QVERIFY(!FilterAliases::hasExtensions("folder:"));
+
+        // The edit dialog lays out with room for its buttons.
+        {
+            FilterKindDialog dlg("video:", "Video", m_win);
+            dlg.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+            for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+                const QRect r(b->mapTo(&dlg, QPoint(0, 0)), b->size());
+                QVERIFY2(dlg.rect().adjusted(4, 4, -4, -4).contains(r), qPrintable(b->text()));
+            }
+            if (qEnvironmentVariableIsSet("TRAWLR_TEST_SHOTS"))
+                dlg.grab().save(qEnvironmentVariable("TRAWLR_TEST_SHOTS") + "/filter-dialog.png");
+        }
+        m_win->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(m_win));
+        m_search->setFocus();
         // Leave the box as searchAsYouType did, for the tests that follow.
         m_search->setText("alpha");
         QTRY_COMPARE(status(), QStringLiteral("2 items"));

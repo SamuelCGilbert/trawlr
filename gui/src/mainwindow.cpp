@@ -25,7 +25,6 @@
 #include <QFile>
 #include <QFrame>
 #include <QHeaderView>
-#include <QInputDialog>
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
@@ -511,13 +510,14 @@ void MainWindow::buildChips()
             const QString canonical = chip.second, label = chip.first;
             connect(b, &QWidget::customContextMenuRequested, this, [this, b, canonical, label](const QPoint &pos) {
                 QMenu menu(this);
-                menu.addAction(tr("Change Search Shortcut..."), this, [this, canonical, label] { editFilterShortcut(canonical, label); });
-                QAction *reset = menu.addAction(tr("Reset to %1").arg(canonical), this, [this, canonical] {
+                menu.addAction(FilterAliases::hasExtensions(canonical) ? tr("Edit Shortcut and Extensions...") : tr("Edit Shortcut..."), this, [this, canonical, label] { editFilterShortcut(canonical, label); });
+                QAction *reset = menu.addAction(tr("Reset to Defaults"), this, [this, canonical] {
                     FilterAliases::setAliases(canonical, {});
+                    FilterAliases::setExtensions(canonical, FilterAliases::defaultExtensions(canonical));
                     applySettingsToAll(false);
                     runSearch();
                 });
-                reset->setEnabled(!FilterAliases::aliases(canonical).isEmpty());
+                reset->setEnabled(!FilterAliases::aliases(canonical).isEmpty() || FilterAliases::extensionsChanged(canonical));
                 menu.exec(b->mapToGlobal(pos));
             });
         }
@@ -539,40 +539,24 @@ void MainWindow::updateFilterTips()
             words << w + QLatin1Char(':');
         if (!words.contains(canonical, Qt::CaseInsensitive))
             words << canonical;
-        return tr("Shortcut: type %1 anywhere in the search").arg(words.join(tr(" or ")));
+        QString t = tr("Shortcut: type %1 anywhere in the search").arg(words.join(tr(" or ")));
+        if (FilterAliases::extensionsChanged(canonical))
+            t += QLatin1Char('\n') + tr("Matches your %n extension(s)", nullptr, FilterAliases::extensions(canonical).size());
+        return t;
     };
     for (const Chip &c : std::as_const(m_chips))
-        c.button->setToolTip(c.canonical.isEmpty() ? tip(c.canonical) : tip(c.canonical) + QLatin1Char('\n') + tr("Right-click to change"));
+        c.button->setToolTip(c.canonical.isEmpty() ? tip(c.canonical) : tip(c.canonical) + QLatin1Char('\n') + tr("Right-click to change the shortcut or extensions"));
     for (QAction *a : m_filterGroup->actions())
         a->setToolTip(tip(a->data().toString()));
 }
 
 void MainWindow::editFilterShortcut(const QString &canonical, const QString &label)
 {
-    QString text = FilterAliases::aliases(canonical).join(QStringLiteral(", "));
-    if (text.isEmpty())
-        text = canonical.chopped(1);
-    for (;;) {
-        bool ok = false;
-        text = QInputDialog::getText(this, tr("%1 Search Shortcut").arg(label),
-                                     tr("Words that show only %1 when typed with a colon anywhere in the search.\n"
-                                        "Separate several with commas. %2 always works too.")
-                                         .arg(label.toLower(), canonical),
-                                     QLineEdit::Normal, text, &ok);
-        if (!ok)
-            return;
-        const QStringList words = FilterAliases::parse(text);
-        const QString problem = FilterAliases::validate(canonical, words);
-        if (problem.isEmpty()) {
-            // Only the built-in word is the same as none of the user's own.
-            const bool builtinOnly = words.isEmpty() || (words.size() == 1 && words.first().compare(canonical.chopped(1), Qt::CaseInsensitive) == 0);
-            FilterAliases::setAliases(canonical, builtinOnly ? QStringList() : words);
-            applySettingsToAll(false);
-            runSearch();
-            return;
-        }
-        QMessageBox::warning(this, tr("Search Shortcut"), problem);
-    }
+    FilterKindDialog dlg(canonical, label, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    applySettingsToAll(false);
+    runSearch();
 }
 
 QList<CommandInfo> MainWindow::commands() const
@@ -877,10 +861,10 @@ void MainWindow::runSearch()
         // In regex mode the whole box is one pattern, so the filter is added
         // as its own term and the pattern as an explicit `regex:` term.
         if (p.regex && !text.trimmed().isEmpty()) {
-            p.text = filter + QStringLiteral(" regex:\"") + text + QLatin1Char('"');
+            p.text = FilterAliases::expand(filter) + QStringLiteral(" regex:\"") + text + QLatin1Char('"');
             p.regex = false;
         } else {
-            p.text = filter + QLatin1Char(' ') + text;
+            p.text = FilterAliases::expand(filter) + QLatin1Char(' ') + text;
         }
     } else {
         p.text = text;
@@ -1775,7 +1759,7 @@ void MainWindow::showSyntaxHelp()
           {"size:>10mb", tr("By size. Also size:1mb..2gb, and empty, tiny, small, medium, large, huge, gigantic")},
           {"dm:today", tr("By date modified. Also yesterday, thisweek, lastmonth, last2weeks, 2024-03, >2023, a..b")},
           {"folder:", tr("Only folders (file: for only files)")},
-          {"pic:", tr("By kind, anywhere in the search: audio: video: pic: doc: zip: exe: (right-click a filter chip to add your own word)")},
+          {"pic:", tr("By kind, anywhere in the search: audio: video: pic: doc: zip: exe: (right-click a filter chip to change its word or extensions)")},
           {"parent:/etc", tr("Directly inside that folder")},
           {"excluded: report", tr("Look in the folders excluded from results too")},
           {"empty:", tr("Empty folders")}}},
