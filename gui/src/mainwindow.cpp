@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include "fileops.h"
+#include "filteraliases.h"
 #include "optionsdialog.h"
 #include "remotedownload.h"
 #include "resultstore.h"
@@ -355,6 +356,12 @@ void MainWindow::buildMenus()
         connect(a, &QAction::triggered, this, &MainWindow::runSearch);
     }
     m_filterGroup->actions().first()->setChecked(true);
+    search->setToolTipsVisible(true);
+    m_searchMenu = search;
+    // Filters of the user's own go here, before New Filter (rebuildCustomFilters).
+    m_newFilter = search->addAction(tr("&New Filter..."));
+    reg(search, QStringLiteral("filter.new"), m_newFilter, QKeySequence());
+    connect(m_newFilter, &QAction::triggered, this, [this] { editCustomFilter(0); });
 
     QMenu *view = menuBar()->addMenu(tr("&View"));
     QMenu *sort = view->addMenu(tr("&Sort By"));
@@ -482,29 +489,179 @@ void MainWindow::buildChips()
         {tr("Audio"), "audio:"},         {tr("Video"), "video:"},    {tr("Archives"), "zip:"},  {tr("Programs"), "exe:"},
     };
     for (const auto &chip : chips) {
-        QAction *action = nullptr;
         for (QAction *a : m_filterGroup->actions())
-            if (a->data().toString() == chip.second)
-                action = a;
-        if (!action)
-            continue;
-        auto *b = new QToolButton(this);
-        b->setObjectName("chip");
-        b->setText(chip.first);
-        b->setCheckable(true);
-        b->setChecked(action->isChecked());
-        b->setFocusPolicy(Qt::NoFocus);
-        b->setCursor(Qt::PointingHandCursor);
-        connect(b, &QToolButton::clicked, action, [b, action] {
-            b->setChecked(true); // clicking the chosen chip again keeps it chosen
-            action->trigger();
-            if (!action->isChecked())
-                action->setChecked(true);
-        });
-        connect(action, &QAction::toggled, b, &QToolButton::setChecked);
-        m_chipRow->addWidget(b);
+            if (a->data().toString() == chip.second) {
+                m_chipRow->addWidget(makeChip(a, chip.first, chip.second));
+                break;
+            }
     }
     m_chipRow->addStretch(1);
+    rebuildCustomFilters();
+}
+
+QToolButton *MainWindow::makeChip(QAction *action, const QString &label, const QString &key)
+{
+    auto *b = new QToolButton(this);
+    b->setObjectName("chip");
+    b->setText(label);
+    b->setCheckable(true);
+    b->setChecked(action->isChecked());
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setCursor(Qt::PointingHandCursor);
+    connect(b, &QToolButton::clicked, action, [b, action] {
+        b->setChecked(true); // clicking the chosen chip again keeps it chosen
+        action->trigger();
+        if (!action->isChecked())
+            action->setChecked(true);
+    });
+    connect(action, &QAction::toggled, b, &QToolButton::setChecked);
+    // Right-click to change the filter, or to make one of your own.
+    b->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(b, &QWidget::customContextMenuRequested, this, [this, b, key, label](const QPoint &pos) {
+        QMenu menu(this);
+        if (key.startsWith(QLatin1Char('@'))) {
+            const int id = key.mid(1).toInt();
+            menu.addAction(tr("Edit Filter..."), this, [this, id] { editCustomFilter(id); });
+            menu.addAction(tr("Delete Filter"), this, [this, id] { deleteCustomFilter(id); });
+        } else if (!key.isEmpty()) {
+            menu.addAction(FilterAliases::hasExtensions(key) ? tr("Edit Shortcut and Extensions...") : tr("Edit Shortcut..."), this,
+                           [this, key, label] { editFilterShortcut(key, label); });
+            QAction *reset = menu.addAction(tr("Reset to Defaults"), this, [this, key] {
+                FilterAliases::setAliases(key, {});
+                FilterAliases::setExtensions(key, FilterAliases::defaultExtensions(key));
+                applySettingsToAll(false);
+                runSearch();
+            });
+            reset->setEnabled(!FilterAliases::aliases(key).isEmpty() || FilterAliases::extensionsChanged(key));
+        }
+        if (!menu.isEmpty())
+            menu.addSeparator();
+        menu.addAction(tr("New Filter..."), this, [this] { editCustomFilter(0); });
+        menu.exec(b->mapToGlobal(pos));
+    });
+    m_chips.append({b, key, label});
+    return b;
+}
+
+void MainWindow::rebuildCustomFilters()
+{
+    if (!m_newFilter)
+        return;
+    QAction *checked = m_filterGroup->checkedAction();
+    const QString checkedKey = checked ? checked->data().toString() : QString();
+    // Drop the old chips and menu entries.
+    for (int i = m_chips.size() - 1; i >= 0; --i)
+        if (m_chips[i].canonical.startsWith(QLatin1Char('@'))) {
+            // Later: this may run from the chip's own right-click menu.
+            m_chipRow->removeWidget(m_chips[i].button);
+            m_chips[i].button->hide();
+            m_chips[i].button->deleteLater();
+            m_chips.removeAt(i);
+        }
+    for (QAction *a : std::as_const(m_customActions)) {
+        m_filterGroup->removeAction(a);
+        m_searchMenu->removeAction(a);
+        a->deleteLater();
+    }
+    m_customActions.clear();
+
+    bool stillChecked = !checkedKey.startsWith(QLatin1Char('@'));
+    for (const FilterAliases::CustomFilter &f : FilterAliases::customFilters()) {
+        auto *a = new QAction(f.name, this);
+        a->setCheckable(true);
+        a->setData(f.key());
+        m_filterGroup->addAction(a);
+        m_searchMenu->insertAction(m_newFilter, a);
+        connect(a, &QAction::triggered, this, &MainWindow::runSearch);
+        m_customActions.append(a);
+        if (f.key() == checkedKey) {
+            a->setChecked(true);
+            stillChecked = true;
+        }
+        // Before the stretch at the end of the row.
+        m_chipRow->insertWidget(m_chipRow->count() - 1, makeChip(a, f.name, f.key()));
+    }
+    // The chosen filter was deleted: show everything again.
+    if (!stillChecked) {
+        m_filterGroup->actions().first()->setChecked(true);
+        runSearch();
+    }
+    updateFilterTips();
+}
+
+void MainWindow::editCustomFilter(int id)
+{
+    FilterAliases::CustomFilter f;
+    for (const FilterAliases::CustomFilter &o : FilterAliases::customFilters())
+        if (o.id == id)
+            f = o;
+    FilterKindDialog dlg(f, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    applySettingsToAll(false);
+    // A new filter is chosen right away, so you see what it finds.
+    if (id == 0)
+        for (QAction *a : std::as_const(m_customActions))
+            if (a->data().toString() == QStringLiteral("@%1").arg(dlg.savedId()))
+                a->setChecked(true);
+    runSearch();
+}
+
+void MainWindow::deleteCustomFilter(int id)
+{
+    QString name;
+    for (const FilterAliases::CustomFilter &o : FilterAliases::customFilters())
+        if (o.id == id)
+            name = o.name;
+    if (QMessageBox::question(this, tr("Delete Filter"), tr("Delete your %1 filter?").arg(name)) != QMessageBox::Yes)
+        return;
+    FilterAliases::removeCustomFilter(id);
+    applySettingsToAll(false);
+    runSearch();
+}
+
+void MainWindow::updateFilterTips()
+{
+    // "Type video: anywhere in the search", with the user's own words first.
+    auto tip = [](const QString &canonical) {
+        if (canonical.isEmpty())
+            return tr("Show every kind of item");
+        if (canonical.startsWith(QLatin1Char('@'))) {
+            for (const FilterAliases::CustomFilter &f : FilterAliases::customFilters())
+                if (f.key() == canonical) {
+                    QStringList words;
+                    for (const QString &w : f.words)
+                        words << w + QLatin1Char(':');
+                    return tr("Shortcut: type %1 anywhere in the search").arg(words.join(tr(" or "))) + QLatin1Char('\n')
+                        + tr("Matches %n extension(s)", nullptr, f.exts.size());
+                }
+            return QString();
+        }
+        QStringList words;
+        for (const QString &w : FilterAliases::aliases(canonical))
+            words << w + QLatin1Char(':');
+        if (!words.contains(canonical, Qt::CaseInsensitive))
+            words << canonical;
+        QString t = tr("Shortcut: type %1 anywhere in the search").arg(words.join(tr(" or ")));
+        if (FilterAliases::extensionsChanged(canonical))
+            t += QLatin1Char('\n') + tr("Matches your %n extension(s)", nullptr, FilterAliases::extensions(canonical).size());
+        return t;
+    };
+    for (const Chip &c : std::as_const(m_chips))
+        c.button->setToolTip(tip(c.canonical) + QLatin1Char('\n')
+                             + (c.canonical.isEmpty() ? tr("Right-click to make a filter of your own")
+                                                      : tr("Right-click to change it or make a filter of your own")));
+    for (QAction *a : m_filterGroup->actions())
+        a->setToolTip(tip(a->data().toString()));
+}
+
+void MainWindow::editFilterShortcut(const QString &canonical, const QString &label)
+{
+    FilterKindDialog dlg(canonical, label, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    applySettingsToAll(false);
+    runSearch();
 }
 
 QList<CommandInfo> MainWindow::commands() const
@@ -524,6 +681,7 @@ void MainWindow::applyShortcuts()
 void MainWindow::applySettings(bool searchSwitches)
 {
     applyShortcuts();
+    rebuildCustomFilters();
     const QString theme = OptionsDialog::theme();
     for (QAction *a : m_themeGroup->actions())
         a->setChecked(a->data().toString() == theme);
@@ -799,17 +957,19 @@ void MainWindow::setSort(const QString &key, bool desc)
 void MainWindow::runSearch()
 {
     QueryParams p;
-    const QString text = m_search->text();
+    // The user's own filter words (`vid:`) become the built-in ones the
+    // service reads. In regex mode the whole box is one pattern.
+    const QString text = m_regex->isChecked() ? m_search->text() : FilterAliases::expand(m_search->text());
     const QString filter = m_filterGroup->checkedAction() ? m_filterGroup->checkedAction()->data().toString() : QString();
     p.regex = m_regex->isChecked();
     if (!filter.isEmpty()) {
         // In regex mode the whole box is one pattern, so the filter is added
         // as its own term and the pattern as an explicit `regex:` term.
         if (p.regex && !text.trimmed().isEmpty()) {
-            p.text = filter + QStringLiteral(" regex:\"") + text + QLatin1Char('"');
+            p.text = FilterAliases::filterTerm(filter) + QStringLiteral(" regex:\"") + text + QLatin1Char('"');
             p.regex = false;
         } else {
-            p.text = filter + QLatin1Char(' ') + text;
+            p.text = FilterAliases::filterTerm(filter) + QLatin1Char(' ') + text;
         }
     } else {
         p.text = text;
@@ -1704,7 +1864,7 @@ void MainWindow::showSyntaxHelp()
           {"size:>10mb", tr("By size. Also size:1mb..2gb, and empty, tiny, small, medium, large, huge, gigantic")},
           {"dm:today", tr("By date modified. Also yesterday, thisweek, lastmonth, last2weeks, 2024-03, >2023, a..b")},
           {"folder:", tr("Only folders (file: for only files)")},
-          {"pic:", tr("By kind: audio: video: pic: doc: zip: exe:")},
+          {"pic:", tr("By kind, anywhere in the search: audio: video: pic: doc: zip: exe: (right-click a filter chip to change its word or extensions)")},
           {"parent:/etc", tr("Directly inside that folder")},
           {"excluded: report", tr("Look in the folders excluded from results too")},
           {"empty:", tr("Empty folders")}}},

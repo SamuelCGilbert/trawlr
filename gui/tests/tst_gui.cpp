@@ -3,6 +3,7 @@
 // window shows. Run with QT_QPA_PLATFORM=offscreen; set TRAWLRD_BIN to
 // the daemon binary (default ../../../target/release/trawlrd).
 #include "fileops.h"
+#include "filteraliases.h"
 #include "instance.h"
 #include "mainwindow.h"
 #include "optionsdialog.h"
@@ -28,6 +29,8 @@
 #include <QMenu>
 #include <QProgressBar>
 #include <QSpinBox>
+#include <QToolButton>
+#include <QPushButton>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -295,6 +298,149 @@ private slots:
         QCOMPARE(nameAt(0), QStringLiteral("alpha report.pdf"));
         QCOMPARE(nameAt(1), QStringLiteral("Alpha.rs"));
         QCOMPARE(m_win->windowTitle(), QStringLiteral("alpha - Trawlr"));
+    }
+
+    void filterWordsAnywhereAndAliases()
+    {
+        // A kind filter works anywhere in the search, not only first.
+        m_search->setText("song audio:");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QTRY_COMPARE(nameAt(0), QStringLiteral("song.mp3"));
+        m_search->setText("alpha doc:");
+        QTRY_COMPARE(nameAt(0), QStringLiteral("alpha report.pdf"));
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+
+        // A word of the user's own picks the same filter.
+        QVERIFY(FilterAliases::validate("doc:", {"docs", "papers"}).isEmpty());
+        FilterAliases::setAliases("doc:", {"docs", "papers"});
+        QCOMPARE(FilterAliases::expand("alpha Papers: !docs:x \"docs:\" ext:docs:"),
+                 QStringLiteral("alpha doc: !doc:x \"docs:\" ext:docs:"));
+        QCOMPARE(FilterAliases::expand("case:docs: regex:a|docs:"), QStringLiteral("case:doc: regex:a|docs:"));
+        m_search->setText("alpha");
+        QTRY_COMPARE(status(), QStringLiteral("2 items"));
+        m_search->setText("alpha papers:");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QCOMPARE(nameAt(0), QStringLiteral("alpha report.pdf"));
+
+        // The chip says how to type it.
+        MainWindow::applySettingsToAll(false);
+        QToolButton *chip = nullptr;
+        for (QToolButton *b : m_win->findChildren<QToolButton *>("chip"))
+            if (b->text() == "Documents")
+                chip = b;
+        QVERIFY(chip);
+        QVERIFY2(chip->toolTip().contains("docs:"), qPrintable(chip->toolTip()));
+
+        // Words that already mean something, or belong to another kind, are refused.
+        QVERIFY(!FilterAliases::validate("pic:", {"case"}).isEmpty());
+        QVERIFY(!FilterAliases::validate("pic:", {"papers"}).isEmpty());
+        QVERIFY(!FilterAliases::validate("pic:", {"im-g"}).isEmpty());
+        QVERIFY(FilterAliases::validate("pic:", {"img", "pic"}).isEmpty());
+
+        FilterAliases::setAliases("doc:", {});
+        QCOMPARE(FilterAliases::expand("papers:"), QStringLiteral("papers:"));
+
+        // Changed extensions: the kind becomes an `ext:` list, and text in the
+        // same term stays a search, grouped so `!` still covers both.
+        QCOMPARE(FilterAliases::parseExtensions(".MP3, txt;*.rs  rs"), QStringList({"mp3", "txt", "rs"}));
+        QVERIFY(!FilterAliases::validateExtensions({}).isEmpty());
+        QVERIFY(!FilterAliases::validateExtensions({"m p4/"}).isEmpty());
+        FilterAliases::setExtensions("audio:", {"mp3", "rs"});
+        QVERIFY(FilterAliases::extensionsChanged("audio:"));
+        QCOMPARE(FilterAliases::expand("x audio:"), QStringLiteral("x ext:mp3;rs"));
+        QCOMPARE(FilterAliases::expand("!case:audio:gam"), QStringLiteral("!<case:ext:mp3;rs case:gam>"));
+        m_search->setText("audio:");
+        QTRY_COMPARE(status(), QStringLiteral("3 items"));
+        m_search->setText("audio: !gam");
+        QTRY_COMPARE(status(), QStringLiteral("2 items"));
+        // The chip uses the changed list too.
+        action("Audio")->trigger();
+        m_search->setText("alpha");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QTRY_COMPARE(nameAt(0), QStringLiteral("Alpha.rs"));
+        action("All")->trigger();
+        FilterAliases::setExtensions("audio:", FilterAliases::defaultExtensions("audio:"));
+        QVERIFY(!FilterAliases::extensionsChanged("audio:"));
+        QCOMPARE(FilterAliases::expand("audio:"), QStringLiteral("audio:"));
+        QVERIFY(!FilterAliases::hasExtensions("folder:"));
+
+        // Filters of the user's own: a chip and menu entry, words, extensions.
+        FilterAliases::CustomFilter cad;
+        cad.name = "Code";
+        cad.words = {"code", "src"};
+        cad.exts = {"rs", "txt"};
+        QVERIFY(FilterAliases::validateCustom(cad).isEmpty());
+        FilterAliases::CustomFilter bad = cad;
+        bad.words = {"video"};
+        QVERIFY(!FilterAliases::validateCustom(bad).isEmpty()); // a built-in word
+        bad.words = {"x"};
+        bad.name = "";
+        QVERIFY(!FilterAliases::validateCustom(bad).isEmpty());
+        const int id = FilterAliases::saveCustomFilter(cad);
+        QVERIFY(id > 0);
+        cad.id = id;
+        bad = cad;
+        bad.id = 0;
+        QVERIFY(!FilterAliases::validateCustom(bad).isEmpty()); // same name and words
+        QVERIFY(!FilterAliases::validate("doc:", {"src"}).isEmpty()); // taken by Code
+        QCOMPARE(FilterAliases::expand("x src:"), QStringLiteral("x ext:rs;txt"));
+        MainWindow::applySettingsToAll(false);
+        QToolButton *codeChip = nullptr;
+        auto findCode = [&] {
+            for (QToolButton *b : m_win->findChildren<QToolButton *>("chip"))
+                if (b->text() == "Code" && b->isVisible())
+                    codeChip = b;
+            return codeChip != nullptr;
+        };
+        QTRY_VERIFY(findCode());
+        QVERIFY2(codeChip->toolTip().contains("code: or src:"), qPrintable(codeChip->toolTip()));
+        m_search->setText("");
+        QTRY_COMPARE(status(), QStringLiteral("8 items"));
+        codeChip->click();
+        QTRY_COMPARE(status(), QStringLiteral("3 items")); // Alpha.rs, gamma.rs, beta.txt
+        action("All")->trigger();
+        m_search->setText("gam code:");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QTRY_COMPARE(nameAt(0), QStringLiteral("gamma.rs"));
+        // Deleting the chosen filter goes back to All.
+        codeChip->click();
+        QTRY_VERIFY(action("Code")->isChecked());
+        FilterAliases::removeCustomFilter(id);
+        MainWindow::applySettingsToAll(false);
+        QTRY_VERIFY(action("All")->isChecked());
+        QTRY_VERIFY(!action("Code"));
+        QCOMPARE(FilterAliases::expand("code:"), QStringLiteral("code:"));
+
+        // The edit dialog lays out with room for its buttons.
+        {
+            FilterKindDialog dlg("video:", "Video", m_win);
+            dlg.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+            for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+                const QRect r(b->mapTo(&dlg, QPoint(0, 0)), b->size());
+                QVERIFY2(dlg.rect().adjusted(4, 4, -4, -4).contains(r), qPrintable(b->text()));
+            }
+            if (qEnvironmentVariableIsSet("TRAWLR_TEST_SHOTS"))
+                dlg.grab().save(qEnvironmentVariable("TRAWLR_TEST_SHOTS") + "/filter-dialog.png");
+        }
+        {
+            FilterKindDialog dlg(FilterAliases::CustomFilter(), m_win);
+            dlg.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+            for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+                const QRect r(b->mapTo(&dlg, QPoint(0, 0)), b->size());
+                QVERIFY2(dlg.rect().adjusted(4, 4, -4, -4).contains(r), qPrintable(b->text()));
+            }
+            if (qEnvironmentVariableIsSet("TRAWLR_TEST_SHOTS"))
+                dlg.grab().save(qEnvironmentVariable("TRAWLR_TEST_SHOTS") + "/new-filter-dialog.png");
+        }
+        m_win->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(m_win));
+        m_search->setFocus();
+        // Leave the box as searchAsYouType did, for the tests that follow.
+        m_search->setText("alpha");
+        QTRY_COMPARE(status(), QStringLiteral("2 items"));
+        QTRY_COMPARE(nameAt(1), QStringLiteral("Alpha.rs"));
     }
 
     void keyboardNavigationAndSelection()

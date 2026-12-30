@@ -1220,4 +1220,13 @@ mod tests {
         assert!(matches_entry(&idx, &c, song));
         assert!(t.ids.contains(&song));
     }
+
+    #[test]
+    fn gui_kind_extension_lists_match() {
+        // The GUI shows these lists for editing (gui/src/filteraliases.cpp).
+        let gui = include_str!("../gui/src/filteraliases.cpp");
+        for (name, list) in [("audio", AUDIO), ("zip", ZIP), ("doc", DOC), ("exe", EXE), ("pic", PIC), ("video", VIDEO)] {
+            assert!(gui.contains(&format!("{{\"{name}\", \"{list}\"}}")), "gui list for {name}: differs from src/query.rs");
+        }
+    }
 }
