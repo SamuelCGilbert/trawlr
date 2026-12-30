@@ -1,11 +1,13 @@
 // macOS: Finder, the launchd daemon's socket, and a login item.
 #include "platform.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QUrl>
@@ -249,4 +251,88 @@ void Platform::setStartAtLogin(bool on)
     QFile f(agentPath());
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
         f.write(plist.toUtf8());
+}
+
+QImage Platform::nativeThumbnail(const QString &, int)
+{
+    return {};
+}
+
+double Platform::probeVideoDuration(const QString &source)
+{
+    if (source.isEmpty())
+        return -1.0;
+    static const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
+    if (ffprobe.isEmpty())
+        return -1.0;
+    QProcess proc;
+    proc.start(ffprobe, {
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-show_entries"), QStringLiteral("format=duration"),
+        QStringLiteral("-of"), QStringLiteral("default=noprint_wrappers=1:nokey=1"),
+        source,
+    });
+    if (!proc.waitForFinished(10000) || proc.exitCode() != 0) {
+        if (proc.state() != QProcess::NotRunning) {
+            proc.kill();
+            proc.waitForFinished(1000);
+        }
+        return -1.0;
+    }
+    bool ok = false;
+    const double secs = QString::fromUtf8(proc.readAllStandardOutput()).trimmed().toDouble(&ok);
+    return (ok && secs > 0.0 && secs < 86400.0 * 30.0) ? secs : -1.0;
+}
+
+QImage Platform::extractVideoFrame(const QString &source, double timestampSec, int maxPx)
+{
+    if (source.isEmpty() || maxPx <= 0)
+        return {};
+    static const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty())
+        return {};
+    const QString filter = QStringLiteral("scale=%1:%1:force_original_aspect_ratio=decrease").arg(maxPx);
+    const QString ss = QString::number(qMax(0.0, timestampSec), 'f', 2);
+
+    auto run = [&](bool fastKeySeek) -> QImage {
+        QStringList args = {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-nostdin")};
+        if (fastKeySeek) {
+            args << QStringLiteral("-noaccurate_seek")
+                 << QStringLiteral("-probesize") << QStringLiteral("65536")
+                 << QStringLiteral("-analyzeduration") << QStringLiteral("0")
+                 << QStringLiteral("-flags2") << QStringLiteral("fast");
+        }
+        args << QStringLiteral("-ss") << ss
+             << QStringLiteral("-i") << source
+             << QStringLiteral("-frames:v") << QStringLiteral("1")
+             << QStringLiteral("-vf") << filter
+             << QStringLiteral("-f") << QStringLiteral("image2pipe")
+             << QStringLiteral("-vcodec") << QStringLiteral("mjpeg")
+             << QStringLiteral("-q:v") << QStringLiteral("5")
+             << QStringLiteral("-");
+        QProcess proc;
+        proc.start(ffmpeg, args);
+        if (!proc.waitForFinished(12000) || proc.exitCode() != 0) {
+            if (proc.state() != QProcess::NotRunning) {
+                proc.kill();
+                proc.waitForFinished(1000);
+            }
+            return {};
+        }
+        QBuffer buf;
+        buf.setData(proc.readAllStandardOutput());
+        if (!buf.open(QIODevice::ReadOnly))
+            return {};
+        QImageReader reader(&buf);
+        reader.setAutoTransform(true);
+        QImage img = reader.read();
+        if (!img.isNull() && (img.width() > maxPx || img.height() > maxPx))
+            img = img.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return img;
+    };
+
+    QImage img = run(true);
+    if (img.isNull())
+        img = run(false);
+    return img;
 }

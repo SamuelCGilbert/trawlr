@@ -50,6 +50,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QToolButton>
+#include <QWheelEvent>
 
 static const char *const kColumnSort[] = {"name", "path", "size", "date"};
 
@@ -186,6 +187,13 @@ MainWindow::MainWindow(const QString &initialSearch, QWidget *parent) : QMainWin
     windows().prepend(this);
     m_view->header()->restoreState(s.value("view/columns").toByteArray());
     m_view->setAutoFitColumns(OptionsDialog::autoFitColumns());
+    m_view->setShowPreviews(s.value("view/showPreviews", true).toBool());
+    m_view->setZoomStep(s.value("view/zoomStep", 0).toInt());
+    if (m_showPreviews)
+        m_showPreviews->setChecked(m_view->showPreviews());
+    connect(m_view, &ResultsView::zoomChanged, this, [](int step, int) {
+        QSettings().setValue("view/zoomStep", step);
+    });
     m_view->header()->setSortIndicatorShown(true);
     m_view->header()->setSectionsClickable(true);
 
@@ -393,6 +401,17 @@ void MainWindow::buildMenus()
         });
     }
     view->addSeparator();
+    add(view, "view.zoomIn", tr("Zoom &In"), QKeySequence(QKeySequence::ZoomIn), [this] { m_view->zoomIn(); });
+    m_commands.last().defaultKeys << QKeySequence(Qt::CTRL | Qt::Key_Equal);
+    add(view, "view.zoomOut", tr("Zoom &Out"), QKeySequence(QKeySequence::ZoomOut), [this] { m_view->zoomOut(); });
+    add(view, "view.zoomReset", tr("&Reset Zoom"), QKeySequence(Qt::CTRL | Qt::Key_0), [this] { m_view->resetZoom(); });
+    m_showPreviews = add(view, "view.previews", tr("Show File &Previews"), QKeySequence(), [this] {
+        QSettings().setValue("view/showPreviews", m_showPreviews->isChecked());
+        applySettingsToAll(false);
+    });
+    m_showPreviews->setCheckable(true);
+    m_showPreviews->setChecked(QSettings().value("view/showPreviews", true).toBool());
+    view->addSeparator();
     m_autoFitColumns = add(view, "view.autoFitColumns", tr("&Fit Columns to Contents"), QKeySequence(), [this] {
         QSettings().setValue("view/autoFitColumns", m_autoFitColumns->isChecked());
         applySettingsToAll(false);
@@ -449,6 +468,7 @@ void MainWindow::buildMenus()
     main->addMenu(search);
     main->addMenu(sort);
     main->addMenu(theme);
+    main->addAction(m_showPreviews);
     main->addAction(m_autoFitColumns);
     if (m_showMenuBar)
         main->addAction(m_showMenuBar);
@@ -535,6 +555,11 @@ void MainWindow::applySettings(bool searchSwitches)
         m_autoFitColumns->setChecked(fit);
     if (fit != m_view->autoFitColumns())
         m_view->setAutoFitColumns(fit);
+    const bool previews = QSettings().value("view/showPreviews", true).toBool();
+    if (m_showPreviews)
+        m_showPreviews->setChecked(previews);
+    if (previews != m_view->showPreviews())
+        m_view->setShowPreviews(previews);
     if (searchSwitches) {
         QSettings s;
         m_matchCase->setChecked(s.value("search/matchCase", false).toBool());
@@ -661,6 +686,7 @@ void MainWindow::activateWithToken(const QString &token)
 
 void MainWindow::hideAway(const QString &activationToken)
 {
+    m_view->hideHoverPreview();
     // Spend the launch token on the window before it goes, or KDE keeps
     // bouncing the launch icon until it gives up waiting.
     if (!activationToken.isEmpty() && onWayland() && windowHandle() && windowHandle()->isExposed()) {
@@ -778,6 +804,8 @@ bool MainWindow::event(QEvent *e)
         auto &list = windows();
         list.removeAll(QPointer<MainWindow>(this));
         list.prepend(this);
+    } else if (e->type() == QEvent::WindowDeactivate) {
+        m_view->hideHoverPreview();
     }
     return QMainWindow::event(e);
 }
@@ -1890,13 +1918,22 @@ void MainWindow::applyTheme(const QString &key)
     Theme::apply();
 }
 
+void MainWindow::wheelEvent(QWheelEvent *e)
+{
+    if (m_view->handleZoomWheel(e))
+        return;
+    QMainWindow::wheelEvent(e);
+}
+
 void MainWindow::closeEvent(QCloseEvent *e)
 {
+    m_view->hideHoverPreview();
     QSettings s;
     s.setValue("window/geometry", saveGeometry());
     s.setValue("view/columns", m_view->header()->saveState());
     s.setValue("view/sort", m_sortKey);
     s.setValue("view/descending", m_desc);
+    s.setValue("view/zoomStep", m_view->zoomStep());
     s.setValue("search/matchCase", m_matchCase->isChecked());
     s.setValue("search/wholeWord", m_wholeWord->isChecked());
     s.setValue("search/matchPath", m_matchPath->isChecked());

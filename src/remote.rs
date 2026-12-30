@@ -94,6 +94,18 @@ pub struct DownloadStream {
     pub reader: Box<dyn Read + Send>,
 }
 
+/// Server-generated or raw image thumbnail bytes returned by
+/// [`RemoteManager::fetch_thumbnail`].
+pub struct ThumbnailData {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Maximum bytes accepted for a server-generated thumbnail response (4 MiB).
+const MAX_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum raw image file size fetched directly as a thumbnail fallback (8 MiB).
+const MAX_RAW_IMAGE_THUMB_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 struct RemoteRuntime {
     state: &'static str,
@@ -142,6 +154,7 @@ pub struct RemoteManager {
     wake_cv: Condvar,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     download_agent: ureq::Agent,
+    thumb_agent: ureq::Agent,
     stream_server: Mutex<Option<Arc<crate::stream::StreamServer>>>,
 }
 
@@ -174,6 +187,26 @@ fn build_agent(for_download: bool) -> ureq::Agent {
     cfg.into()
 }
 
+fn build_thumb_agent() -> ureq::Agent {
+    ensure_crypto_provider();
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .no_delay(true)
+        .input_buffer_size(64 * 1024)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(12)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(25)))
+        .timeout_recv_body(Some(Duration::from_secs(25)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 impl RemoteManager {
     pub fn new(settings: Arc<Settings>) -> Arc<RemoteManager> {
         let remotes = settings.remotes.clone();
@@ -196,6 +229,7 @@ impl RemoteManager {
             wake_cv: Condvar::new(),
             worker: Mutex::new(None),
             download_agent: build_agent(true),
+            thumb_agent: build_thumb_agent(),
             stream_server: Mutex::new(None),
         })
     }
@@ -593,6 +627,118 @@ impl RemoteManager {
         };
         srv.register(&remote, &clean, size_hint, mtime_hint)
     }
+
+    /// Fetch a thumbnail image for `rel_path` inside `remote_name`.
+    ///
+    /// For Nextcloud remotes, queries the server's preview endpoint first so
+    /// even multi-GB videos and huge photos return a small cached JPEG without
+    /// downloading the file. Falls back to fetching small directly-decodable
+    /// image files over WebDAV when the server has no preview endpoint.
+    pub fn fetch_thumbnail(
+        &self,
+        remote_name: &str,
+        rel_path: &str,
+        size: u32,
+        size_hint: Option<u64>,
+    ) -> Result<ThumbnailData, String> {
+        let remote = self.resolved(remote_name)?;
+        let clean = validate_rel_path(rel_path)?;
+        let px = size.clamp(32, 1920);
+        let password = remote.read_password()?;
+        let auth = basic_auth_header(&remote.username, password.as_deref());
+
+        if remote.kind == RemoteKind::Nextcloud {
+            // Nextcloud's /files/api/v1/thumbnail/{w}/{h}/ endpoint crops to the
+            // requested w:h aspect ratio. Request 16:9 for videos so widescreen
+            // clips are not cropped into a 1:1 square.
+            let h = if is_video_ext(&clean) { (px * 9 / 16).max(32) } else { px };
+            let url = format!(
+                "{}/index.php/apps/files/api/v1/thumbnail/{px}/{h}/{}",
+                remote.base_url,
+                percent_encode_path(&clean)
+            );
+            let mut req = self.thumb_agent.get(&url).header("Accept", "image/*");
+            if let Some(a) = &auth {
+                req = req.header("Authorization", a);
+            }
+            if let Ok(resp) = req.call() {
+                if resp.status().as_u16() == 200 {
+                    let mime = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if mime.starts_with("image/") {
+                        let mut bytes = Vec::new();
+                        if resp.into_body().into_reader().take((MAX_THUMBNAIL_BYTES + 1) as u64).read_to_end(&mut bytes).is_ok()
+                            && !bytes.is_empty()
+                            && bytes.len() <= MAX_THUMBNAIL_BYTES
+                        {
+                            return Ok(ThumbnailData { mime, bytes });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback for generic WebDAV (or Nextcloud when preview API returned
+        // 404): fetch small raster/SVG images directly so the GUI can decode
+        // and scale them.
+        if is_direct_image_ext(&clean) && size_hint.is_none_or(|s| s > 0 && s <= MAX_RAW_IMAGE_THUMB_BYTES) {
+            let url = format!("{}{}", remote.dav_url, percent_encode_path(&clean));
+            let mut req = self.thumb_agent.get(&url);
+            if let Some(a) = &auth {
+                req = req.header("Authorization", a);
+            }
+            let resp = req.call().map_err(|e| format_transport_error(e, self.settings.system))?;
+            if resp.status().as_u16() == 200 {
+                let clen = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                if clen.is_none_or(|c| c <= MAX_RAW_IMAGE_THUMB_BYTES) {
+                    let mime = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "application/octet-stream".into());
+                    let mut bytes = Vec::new();
+                    if resp
+                        .into_body()
+                        .into_reader()
+                        .take(MAX_RAW_IMAGE_THUMB_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .is_ok()
+                        && !bytes.is_empty()
+                        && (bytes.len() as u64) <= MAX_RAW_IMAGE_THUMB_BYTES
+                    {
+                        return Ok(ThumbnailData { mime, bytes });
+                    }
+                }
+            }
+        }
+
+        Err("no preview available".into())
+    }
+}
+
+fn is_direct_image_ext(path: &str) -> bool {
+    let Some(ext) = path.rsplit('.').next() else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "ico" | "svg"
+    )
+}
+
+fn is_video_ext(path: &str) -> bool {
+    let Some(ext) = path.rsplit('.').next() else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "flv" | "ts" | "mts" | "m2ts" | "mpg" | "mpeg" | "ogv" | "3gp" | "asf" | "vob"
+    )
 }
 
 /// Build the web URL for an item inside a remote (for "Open in Browser").
@@ -1342,7 +1488,7 @@ pub(crate) fn basic_auth_header(username: &str, password: Option<&str>) -> Optio
     Some(format!("Basic {}", base64_encode(raw.as_bytes())))
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -1587,8 +1733,20 @@ mod tests {
                     }
                     let tree = s_state.lock().unwrap();
                     if method == "GET" {
+                        if path == "/index.php/apps/files/api/v1/thumbnail/256/144/Videos/clip.mp4" {
+                            let body = b"\xff\xd8\xff\xe0fake-jpeg-thumb";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                            continue;
+                        }
                         let body: Option<Vec<u8>> = if path.ends_with("/Videos/clip.mp4") {
                             Some(b"hello-video-bytes-12345".to_vec())
+                        } else if path.ends_with("/Docs/photo.png") {
+                            Some(b"\x89PNG\r\n\x1a\nraw-png".to_vec())
                         } else if let Some((name, data)) = &tree.extra_file {
                             if path.ends_with(&format!("/Docs/{}", percent_encode_component(name))) {
                                 Some(data.clone())
@@ -1599,8 +1757,9 @@ mod tests {
                             None
                         };
                         if let Some(b) = body {
+                            let ct = if path.ends_with(".png") { "image/png" } else { "application/octet-stream" };
                             let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nLast-Modified: Sat, 26 Dec 2026 17:27:00 GMT\r\nConnection: close\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nLast-Modified: Sat, 26 Dec 2026 17:27:00 GMT\r\nConnection: close\r\n\r\n",
                                 b.len()
                             );
                             let _ = stream.write_all(hdr.as_bytes());
@@ -1753,6 +1912,16 @@ poll_interval_seconds = 0
 
         // 5. Path traversal rejected.
         assert!(mgr.open_download("Nextcloud", "../etc/passwd").is_err());
+
+        // 5b. Remote thumbnails: Nextcloud preview API + raw image fallback + non-image miss.
+        let thumb = mgr.fetch_thumbnail("Nextcloud", "Videos/clip.mp4", 256, Some(23)).unwrap();
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(thumb.bytes, b"\xff\xd8\xff\xe0fake-jpeg-thumb");
+        let raw_img = mgr.fetch_thumbnail("Nextcloud", "Docs/photo.png", 256, Some(15)).unwrap();
+        assert_eq!(raw_img.mime, "image/png");
+        assert_eq!(raw_img.bytes, b"\x89PNG\r\n\x1a\nraw-png");
+        assert!(mgr.fetch_thumbnail("Nextcloud", "Docs/notes.txt", 256, Some(10)).is_err());
+        assert!(mgr.fetch_thumbnail("Nextcloud", "../etc/passwd", 256, None).is_err());
 
         // 6. Web URL and local path helpers.
         assert_eq!(
