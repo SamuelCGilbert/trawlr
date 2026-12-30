@@ -3,6 +3,7 @@
 // window shows. Run with QT_QPA_PLATFORM=offscreen; set TRAWLRD_BIN to
 // the daemon binary (default ../../../target/release/trawlrd).
 #include "fileops.h"
+#include "filteraliases.h"
 #include "instance.h"
 #include "mainwindow.h"
 #include "optionsdialog.h"
@@ -28,6 +29,7 @@
 #include <QMenu>
 #include <QProgressBar>
 #include <QSpinBox>
+#include <QToolButton>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -295,6 +297,52 @@ private slots:
         QCOMPARE(nameAt(0), QStringLiteral("alpha report.pdf"));
         QCOMPARE(nameAt(1), QStringLiteral("Alpha.rs"));
         QCOMPARE(m_win->windowTitle(), QStringLiteral("alpha - Trawlr"));
+    }
+
+    void filterWordsAnywhereAndAliases()
+    {
+        // A kind filter works anywhere in the search, not only first.
+        m_search->setText("song audio:");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QTRY_COMPARE(nameAt(0), QStringLiteral("song.mp3"));
+        m_search->setText("alpha doc:");
+        QTRY_COMPARE(nameAt(0), QStringLiteral("alpha report.pdf"));
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+
+        // A word of the user's own picks the same filter.
+        QVERIFY(FilterAliases::validate("doc:", {"docs", "papers"}).isEmpty());
+        FilterAliases::setAliases("doc:", {"docs", "papers"});
+        QCOMPARE(FilterAliases::primary("doc:"), QStringLiteral("docs:"));
+        QCOMPARE(FilterAliases::expand("alpha Papers: !docs:x \"docs:\" ext:docs:"),
+                 QStringLiteral("alpha doc: !doc:x \"docs:\" ext:docs:"));
+        QCOMPARE(FilterAliases::expand("case:docs: regex:a|docs:"), QStringLiteral("case:doc: regex:a|docs:"));
+        m_search->setText("alpha");
+        QTRY_COMPARE(status(), QStringLiteral("2 items"));
+        m_search->setText("alpha papers:");
+        QTRY_COMPARE(status(), QStringLiteral("1 item"));
+        QCOMPARE(nameAt(0), QStringLiteral("alpha report.pdf"));
+
+        // The chip says how to type it.
+        MainWindow::applySettingsToAll(false);
+        QToolButton *chip = nullptr;
+        for (QToolButton *b : m_win->findChildren<QToolButton *>("chip"))
+            if (b->text() == "Documents")
+                chip = b;
+        QVERIFY(chip);
+        QVERIFY2(chip->toolTip().contains("docs:"), qPrintable(chip->toolTip()));
+
+        // Words that already mean something, or belong to another kind, are refused.
+        QVERIFY(!FilterAliases::validate("pic:", {"case"}).isEmpty());
+        QVERIFY(!FilterAliases::validate("pic:", {"papers"}).isEmpty());
+        QVERIFY(!FilterAliases::validate("pic:", {"im-g"}).isEmpty());
+        QVERIFY(FilterAliases::validate("pic:", {"img", "pic"}).isEmpty());
+
+        FilterAliases::setAliases("doc:", {});
+        QCOMPARE(FilterAliases::expand("papers:"), QStringLiteral("papers:"));
+        // Leave the box as searchAsYouType did, for the tests that follow.
+        m_search->setText("alpha");
+        QTRY_COMPARE(status(), QStringLiteral("2 items"));
+        QTRY_COMPARE(nameAt(1), QStringLiteral("Alpha.rs"));
     }
 
     void keyboardNavigationAndSelection()

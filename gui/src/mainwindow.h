@@ -109,6 +109,8 @@ private:
     void showContextMenu(const QPoint &globalPos);
     void addExcludeMenu(QMenu *menu);
     void showSyntaxHelp();
+    void updateFilterTips();
+    void editFilterShortcut(const QString &canonical, const QString &label);
     void showIndexStatus(const QJsonObject &s);
 
     Client *m_client;
@@ -118,6 +120,12 @@ private:
     QLineEdit *m_search;
     QToolButton *m_menuButton;
     QHBoxLayout *m_chipRow;
+    struct Chip {
+        QToolButton *button;
+        QString canonical; // "video:"
+        QString label;     // "Video"
+    };
+    QList<Chip> m_chips;
     BusyBar *m_busy;
     QLabel *m_countLabel;
     QLabel *m_timeLabel;

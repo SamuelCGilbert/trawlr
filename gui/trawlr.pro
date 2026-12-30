@@ -7,11 +7,11 @@ VERSION = 0.2.1
 DEFINES += APP_VERSION=\\\"$$VERSION\\\"
 
 SOURCES += src/main.cpp src/client.cpp src/remotedownload.cpp src/resultstore.cpp src/resultsview.cpp src/mainwindow.cpp \
-    src/instance.cpp src/shortcuts.cpp src/optionsdialog.cpp \
+    src/instance.cpp src/shortcuts.cpp src/filteraliases.cpp src/optionsdialog.cpp \
     src/theme.cpp src/icons.cpp src/widgets.cpp \
     src/terminal.cpp src/fileops.cpp
 HEADERS += src/client.h src/remotedownload.h src/resultstore.h src/resultsview.h src/mainwindow.h src/rangeset.h \
-    src/instance.h src/shortcuts.h src/globalhotkey.h src/optionsdialog.h src/windowactivation.h \
+    src/instance.h src/shortcuts.h src/filteraliases.h src/globalhotkey.h src/optionsdialog.h src/windowactivation.h \
     src/theme.h src/icons.h src/widgets.h \
     src/terminal.h src/fileops.h src/peercheck.h
 RESOURCES += resources.qrc
