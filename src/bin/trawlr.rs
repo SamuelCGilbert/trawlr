@@ -52,6 +52,8 @@ Options:
       --rebuild    throw the index away and scan from scratch
       --fetch PATH download a remote file (e.g. Nextcloud:/Videos/clip.mp4)
       --stream PATH print a local HTTP Range stream URL for a remote file
+      --play PLAYER ARGS...  start PLAYER, streaming files that sit on a
+                   network/cloud mount of a remote (used by the file manager)
   -o, --output F   write --fetch output to file F (default: stdout)
   -h, --help       show this help
 ";
@@ -166,6 +168,48 @@ fn open_window(args: Vec<String>) -> Result<i32, String> {
     Err(format!("cannot start {}: {err}", gui.display()))
 }
 
+/// `trawlr --play PLAYER ARGS...`: see `trawlr::play`. Never fails to start
+/// the player because of Trawlr: any file it cannot stream is passed as is.
+fn play(cmd: &[String]) -> Result<i32, String> {
+    use trawlr::play::{local_path_arg, on_slow_mount, remote_for_path, rewrite_player_args, MountedRemote};
+    let Some((program, args)) = cmd.split_first() else {
+        return Err("--play needs a player command, e.g. trawlr --play vlc FILE".into());
+    };
+    let mut client = Client::connect().ok();
+    let remotes: Vec<MountedRemote> = client
+        .as_mut()
+        .and_then(|c| c.call(json!({"op": "status"})).ok())
+        .map(|s| {
+            s["remotes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    Some(MountedRemote { name: r["name"].as_str()?.to_string(), local_path: PathBuf::from(r["local_path"].as_str()?) })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (args, _) = rewrite_player_args(program, args, |a| {
+        let path = local_path_arg(a)?;
+        let (remote, rel) = remote_for_path(&path, &remotes)?;
+        if !on_slow_mount(&path) {
+            return None;
+        }
+        let reply = client.as_mut()?.call(json!({"op": "stream", "remote": remote, "path": rel})).ok()?;
+        reply["url"].as_str().map(str::to_string)
+    });
+    drop(client);
+    #[cfg(unix)]
+    let err = std::process::Command::new(program).args(&args).exec();
+    #[cfg(windows)]
+    let err = match std::process::Command::new(program).args(&args).spawn() {
+        Ok(_) => return Ok(0),
+        Err(e) => e,
+    };
+    Err(format!("cannot start {program}: {err}"))
+}
+
 fn run() -> Result<i32, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
@@ -174,6 +218,9 @@ fn run() -> Result<i32, String> {
         }
         eprint!("{HELP}");
         return Ok(2);
+    }
+    if argv[0] == "--play" {
+        return play(&argv[1..]);
     }
     if argv.iter().take_while(|a| *a != "--").any(|a| WINDOW_FLAGS.contains(&a.as_str())) {
         return open_window(argv.into_iter().filter(|a| a != "--gui" && a != "-g").collect());

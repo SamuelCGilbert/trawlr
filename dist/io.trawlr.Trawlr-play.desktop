@@ -1,0 +1,19 @@
+# Opens videos and music in VLC, but streams files on a network or cloud
+# mount of a Trawlr remote (rclone, sshfs, NFS, SMB) through trawlrd's local
+# HTTP Range stream, which seeks faster than reading through the mount.
+# Local files go to VLC unchanged. Make it the default player with:
+#   xdg-mime default io.trawlr.Trawlr-play.desktop video/mp4 video/x-matroska ...
+[Desktop Entry]
+Type=Application
+Name=VLC (Trawlr stream)
+GenericName=Media player
+Comment=Play in VLC, streaming files on cloud mounts through Trawlr
+Exec=trawlr --play vlc --started-from-file %U
+TryExec=vlc
+Icon=vlc
+NoDisplay=true
+Terminal=false
+StartupNotify=true
+StartupWMClass=vlc
+Categories=AudioVideo;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/x-ms-wmv;video/x-flv;video/mp2t;video/mpeg;video/ogg;video/3gpp;video/x-m4v;audio/mpeg;audio/mp4;audio/flac;audio/ogg;audio/x-wav;audio/x-matroska;audio/aac;
