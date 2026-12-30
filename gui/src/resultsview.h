@@ -15,6 +15,7 @@
 
 class QHeaderView;
 class QLineEdit;
+class HoverPreviewPopup;
 
 class ResultsView : public QAbstractScrollArea {
     Q_OBJECT
@@ -33,10 +34,13 @@ public:
     void setZoomStep(int step);
     void zoomIn() { setZoomStep(m_zoomStep + 1); }
     void zoomOut() { setZoomStep(m_zoomStep - 1); }
-    void resetZoom() { setZoomStep(0); }
+    void resetZoom();
     bool handleZoomWheel(QWheelEvent *e);
     void setShowPreviews(bool on);
     bool showPreviews() const { return m_showPreviews; }
+    void hideHoverPreview();
+    HoverPreviewPopup *hoverPreview() const { return m_hoverPreview; }
+    QRect previewHitRect(qint64 row) const;
     void selectAll();
     void selectOnly(qint64 row);
     // Plain words of the search, shown bold where they occur in a name.
@@ -111,6 +115,8 @@ private:
     void finishEdit(bool commit);
     void scheduleThumbnails();
     void requestVisibleThumbnails();
+    void showHoverPreviewFor(qint64 row);
+    void updateHoverPreviewAt(const QPoint &pos);
 
     ResultStore *m_store;
     QHeaderView *m_header;
@@ -126,6 +132,9 @@ private:
     quint64 m_thumbGen = 0;
     QTimer m_thumbTimer;
     bool m_thumbRepaintPending = false;
+    HoverPreviewPopup *m_hoverPreview = nullptr;
+    QTimer m_hoverPreviewTimer;
+    qint64 m_hoverPreviewRow = -1;
     QStringList m_terms;
     bool m_paintingSelected = false;
     int m_emptyGlyph = -1;

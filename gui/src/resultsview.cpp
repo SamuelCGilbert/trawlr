@@ -1,4 +1,5 @@
 #include "resultsview.h"
+#include "hoverpreview.h"
 #include "icons.h"
 #include "remotedownload.h"
 #include "theme.h"
@@ -152,7 +153,17 @@ ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollA
     m_thumbTimer.setSingleShot(true);
     m_thumbTimer.setInterval(40);
     connect(&m_thumbTimer, &QTimer::timeout, this, &ResultsView::requestVisibleThumbnails);
-    connect(ThumbnailCache::instance(), &ThumbnailCache::thumbnailReady, this, [this] {
+    m_hoverPreviewTimer.setSingleShot(true);
+    m_hoverPreviewTimer.setInterval(220);
+    connect(&m_hoverPreviewTimer, &QTimer::timeout, this, [this] {
+        if (m_hoverPreviewRow >= 0)
+            showHoverPreviewFor(m_hoverPreviewRow);
+    });
+    connect(ThumbnailCache::instance(), &ThumbnailCache::thumbnailReady, this, [this](const QString &key) {
+        if (m_hoverPreview && m_hoverPreview->isVisible() && m_hoverPreview->currentRowKey() == key && m_hoverPreviewRow >= 0) {
+            if (const Row *row = m_store->cached(m_hoverPreviewRow))
+                m_hoverPreview->updateFallbackThumb(key, ThumbnailCache::instance()->lookup(*row));
+        }
         if (m_thumbRepaintPending)
             return;
         m_thumbRepaintPending = true;
@@ -172,6 +183,7 @@ ResultsView::ResultsView(ResultStore *store, QWidget *parent) : QAbstractScrollA
     });
 
     connect(store, &ResultStore::resultsReset, this, [this] {
+        hideHoverPreview();
         finishEdit(false);
         m_sel.clear();
         m_current = m_anchor = m_hover = -1;
@@ -290,14 +302,96 @@ void ResultsView::setZoomStep(int step)
     emit zoomChanged(m_zoomStep, m_iconSize);
 }
 
+void ResultsView::resetZoom()
+{
+    if (m_hoverPreview && m_hoverPreview->isVisible()) {
+        m_hoverPreview->resetPreviewSize();
+        return;
+    }
+    if (m_zoomStep == 0 && m_hoverPreview)
+        m_hoverPreview->resetPreviewSize();
+    setZoomStep(0);
+}
+
 void ResultsView::setShowPreviews(bool on)
 {
     if (m_showPreviews == on)
         return;
     m_showPreviews = on;
-    if (on)
+    if (!on)
+        hideHoverPreview();
+    else
         scheduleThumbnails();
     viewport()->update();
+}
+
+QRect ResultsView::previewHitRect(qint64 row) const
+{
+    if (row < 0 || row >= m_store->total() || m_header->isSectionHidden(ColName))
+        return {};
+    const qint64 top = verticalScrollBar()->value();
+    const int y = int(row - top) * m_rowH;
+    if (y + m_rowH <= 0 || y >= viewport()->height())
+        return {};
+    const int x = m_header->sectionViewportPosition(ColName) + 12;
+    const int iconY = y + (m_rowH - m_iconSize) / 2;
+    return QRect(x, iconY, m_iconSize, m_iconSize).adjusted(-4, -4, 4, 4);
+}
+
+void ResultsView::hideHoverPreview()
+{
+    m_hoverPreviewTimer.stop();
+    m_hoverPreviewRow = -1;
+    if (m_hoverPreview)
+        m_hoverPreview->hidePreview();
+}
+
+void ResultsView::showHoverPreviewFor(qint64 row)
+{
+    if (!m_showPreviews || isEditingName() || row < 0 || row >= m_store->total()) {
+        hideHoverPreview();
+        return;
+    }
+    const Row *rp = m_store->cached(row);
+    if (!rp || !ThumbnailCache::isPreviewable(*rp)) {
+        hideHoverPreview();
+        return;
+    }
+    const QRect hit = previewHitRect(row);
+    if (hit.isEmpty()) {
+        hideHoverPreview();
+        return;
+    }
+    if (!m_hoverPreview)
+        m_hoverPreview = new HoverPreviewPopup(window());
+    const QRect iconRect = hit.adjusted(4, 4, -4, -4);
+    const QRect anchorGlobal(viewport()->mapToGlobal(iconRect.topLeft()), iconRect.size());
+    QToolTip::hideText();
+    m_hoverPreviewRow = row;
+    m_hoverPreview->showFor(*rp, anchorGlobal, ThumbnailCache::instance()->lookup(*rp));
+}
+
+void ResultsView::updateHoverPreviewAt(const QPoint &pos)
+{
+    if (!m_showPreviews || isEditingName()) {
+        hideHoverPreview();
+        return;
+    }
+    const qint64 row = rowAt(pos.y());
+    if (row >= 0 && previewHitRect(row).contains(pos)) {
+        const Row *rp = m_store->cached(row);
+        if (rp && ThumbnailCache::isPreviewable(*rp)) {
+            if (m_hoverPreview && m_hoverPreview->isVisible()) {
+                if (m_hoverPreviewRow != row)
+                    showHoverPreviewFor(row);
+            } else if (m_hoverPreviewRow != row) {
+                m_hoverPreviewRow = row;
+                m_hoverPreviewTimer.start();
+            }
+            return;
+        }
+    }
+    hideHoverPreview();
 }
 
 void ResultsView::scheduleThumbnails()
@@ -328,6 +422,14 @@ void ResultsView::requestVisibleThumbnails()
 
 bool ResultsView::handleZoomWheel(QWheelEvent *e)
 {
+    if (m_hoverPreview && m_hoverPreview->isVisible()) {
+        if (e->modifiers() & Qt::ControlModifier)
+            return m_hoverPreview->adjustSizeByWheel(e);
+        if (m_hoverPreview->isVideo())
+            return m_hoverPreview->scrubByWheel(e);
+        hideHoverPreview();
+        return false;
+    }
     if (!(e->modifiers() & Qt::ControlModifier)) {
         m_wheelAccum = 0;
         return false;
@@ -402,6 +504,7 @@ void ResultsView::resizeEvent(QResizeEvent *e)
 
 void ResultsView::scrollContentsBy(int, int dy)
 {
+    hideHoverPreview();
     if (dy) {
         scheduleAutoFit();
         scheduleThumbnails();
@@ -876,6 +979,7 @@ void ResultsView::moveCurrent(qint64 row, Qt::KeyboardModifiers mods)
 
 void ResultsView::mousePressEvent(QMouseEvent *e)
 {
+    hideHoverPreview();
     setFocus(Qt::MouseFocusReason);
     const qint64 row = rowAt(e->pos().y());
     m_pressPos = e->pos();
@@ -929,6 +1033,10 @@ void ResultsView::mouseMoveEvent(QMouseEvent *e)
         m_hover = row;
         viewport()->update();
     }
+    if (e->buttons() == Qt::NoButton)
+        updateHoverPreviewAt(e->pos());
+    else
+        hideHoverPreview();
 }
 
 void ResultsView::mouseReleaseEvent(QMouseEvent *e)
@@ -987,6 +1095,7 @@ void ResultsView::keyPressEvent(QKeyEvent *e)
 
 void ResultsView::contextMenuEvent(QContextMenuEvent *e)
 {
+    hideHoverPreview();
     if (e->reason() == QContextMenuEvent::Keyboard && m_current >= 0) {
         const int y = int(m_current - verticalScrollBar()->value()) * m_rowH + m_rowH;
         emit contextMenuRequested(viewport()->mapToGlobal(QPoint(40, y)));
@@ -1003,6 +1112,7 @@ void ResultsView::focusInEvent(QFocusEvent *e)
 
 void ResultsView::focusOutEvent(QFocusEvent *e)
 {
+    hideHoverPreview();
     QAbstractScrollArea::focusOutEvent(e);
     viewport()->update();
 }
@@ -1011,7 +1121,13 @@ bool ResultsView::viewportEvent(QEvent *e)
 {
     if (e->type() == QEvent::ToolTip) {
         auto *he = static_cast<QHelpEvent *>(e);
-        const Row *row = m_store->cached(rowAt(he->pos().y()));
+        const qint64 r = rowAt(he->pos().y());
+        const Row *row = m_store->cached(r);
+        if (m_showPreviews && row && ThumbnailCache::isPreviewable(*row) && previewHitRect(r).contains(he->pos())) {
+            QToolTip::hideText();
+            showHoverPreviewFor(r);
+            return true;
+        }
         if (row) {
             const QLocale loc;
             QString tip = row->path();
@@ -1025,9 +1141,12 @@ bool ResultsView::viewportEvent(QEvent *e)
             QToolTip::hideText();
         return true;
     }
-    if (e->type() == QEvent::Leave && m_hover != -1) {
-        m_hover = -1;
-        viewport()->update();
+    if (e->type() == QEvent::Leave) {
+        hideHoverPreview();
+        if (m_hover != -1) {
+            m_hover = -1;
+            viewport()->update();
+        }
     }
     return QAbstractScrollArea::viewportEvent(e);
 }
@@ -1046,6 +1165,7 @@ static int baseNameLength(const QString &name, bool isDir)
 
 bool ResultsView::editName(const QString &text)
 {
+    hideHoverPreview();
     if (m_sel.isEmpty())
         return false;
     const qint64 r = m_sel.contains(m_current) ? m_current : m_sel.ranges().first().first;

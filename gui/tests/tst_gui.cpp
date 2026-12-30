@@ -3,6 +3,7 @@
 // window shows. Run with QT_QPA_PLATFORM=offscreen; set TRAWLRD_BIN to
 // the daemon binary (default ../../../target/release/trawlrd).
 #include "fileops.h"
+#include "hoverpreview.h"
 #include "instance.h"
 #include "mainwindow.h"
 #include "optionsdialog.h"
@@ -1853,6 +1854,84 @@ private slots:
         QVERIFY(!server.thumbnails.isEmpty());
         QCOMPARE(server.thumbnails.first()["remote"].toString(), QStringLiteral("Nextcloud"));
         QCOMPARE(server.thumbnails.first()["path"].toString(), QStringLiteral("Videos/clip.mp4"));
+    }
+
+    void hoverPreviewZoomAndVideoScrub()
+    {
+        qputenv("TRAWLR_THUMB_CACHE_DIR", m_dir.filePath("thumbcache-hover").toLocal8Bit());
+        QSettings().setValue("view/hoverPreviewSize", HoverPreviewPopup::kDefaultPreviewPx);
+        QSettings().setValue("view/zoomStep", 0);
+        ThumbnailCache::instance()->clearMemory();
+
+        QByteArray pngBytes;
+        {
+            QBuffer buf(&pngBytes);
+            QVERIFY(buf.open(QIODevice::WriteOnly));
+            QImage vidFrame(320, 180, QImage::Format_RGB32);
+            vidFrame.fill(QColor(60, 140, 210));
+            QVERIFY(vidFrame.save(&buf, "PNG"));
+        }
+        RemoteServer server;
+        server.thumbnailPng = pngBytes;
+        QVERIFY(server.start());
+
+        MainWindow win({});
+        win.show();
+        auto *view = win.findChild<ResultsView *>();
+        auto *store = win.findChild<ResultStore *>();
+        QTRY_VERIFY(store->cached(0));
+        QTRY_VERIFY(!ThumbnailCache::instance()->lookup(*store->cached(0)).isNull());
+
+        const QRect hit = view->previewHitRect(0);
+        QVERIFY(!hit.isEmpty());
+        const QPoint iconCenter = hit.center();
+
+        // Hover over the preview icon rect: popup appears after hover delay.
+        auto sendMove = [view](const QPoint &pt) {
+            QMouseEvent ev(QEvent::MouseMove, QPointF(pt), QPointF(view->viewport()->mapToGlobal(pt)), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(view->viewport(), &ev);
+        };
+        sendMove(iconCenter);
+        QTRY_VERIFY(view->hoverPreview() && view->hoverPreview()->isVisible());
+        HoverPreviewPopup *popup = view->hoverPreview();
+        QVERIFY(popup->isVideo());
+        QCOMPARE(popup->previewSize(), HoverPreviewPopup::kDefaultPreviewPx);
+        QCOMPARE(view->zoomStep(), 0);
+
+        // Ctrl+Wheel up resizes the hover preview popup without changing the list's zoomStep.
+        QWheelEvent ctrlUp(QPointF(iconCenter), QPointF(iconCenter), QPoint(), QPoint(0, 120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(view->viewport(), &ctrlUp);
+        QVERIFY(popup->previewSize() > HoverPreviewPopup::kDefaultPreviewPx);
+        QCOMPARE(view->zoomStep(), 0);
+        const int bigger = popup->previewSize();
+        QCOMPARE(QSettings().value("view/hoverPreviewSize").toInt(), bigger);
+
+        // Ctrl+Wheel down shrinks the hover preview popup back down.
+        QWheelEvent ctrlDown(QPointF(iconCenter), QPointF(iconCenter), QPoint(), QPoint(0, -120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(view->viewport(), &ctrlDown);
+        QCOMPARE(popup->previewSize(), HoverPreviewPopup::kDefaultPreviewPx);
+
+        // Resize larger, then Reset Zoom (Ctrl+0) resets the hover preview size when visible.
+        QApplication::sendEvent(view->viewport(), &ctrlUp);
+        QCOMPARE(popup->previewSize(), bigger);
+        view->resetZoom();
+        QCOMPARE(popup->previewSize(), HoverPreviewPopup::kDefaultPreviewPx);
+
+        // Plain scroll wheel down/up while open on a video scrubs forward/backward.
+        QCOMPARE(popup->scrubPosition(), 0.0);
+        QWheelEvent scrubFwd(QPointF(iconCenter), QPointF(iconCenter), QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(view->viewport(), &scrubFwd);
+        QVERIFY(popup->scrubPosition() > 0.0);
+        const double pos1 = popup->scrubPosition();
+        QApplication::sendEvent(view->viewport(), &scrubFwd);
+        QVERIFY(popup->scrubPosition() > pos1);
+        QWheelEvent scrubBack(QPointF(iconCenter), QPointF(iconCenter), QPoint(), QPoint(0, 120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(view->viewport(), &scrubBack);
+        QVERIFY(popup->scrubPosition() <= pos1 + 0.01);
+
+        // Moving the cursor off the preview rect hides the hover preview.
+        sendMove(QPoint(hit.right() + 60, iconCenter.y()));
+        QVERIFY(!popup->isVisible());
     }
 
     void cleanupTestCase()

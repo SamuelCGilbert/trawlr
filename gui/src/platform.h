@@ -112,4 +112,10 @@ void setStartAtLogin(bool on);
 // Never downloads/hydrates Windows cloud placeholders.
 QImage nativeThumbnail(const QString &path, int maxPx);
 
+// Probe duration (in seconds, <= 0 if unknown) and extract a video frame at
+// `timestampSec` from a local/mounted file path or localhost HTTP stream URL.
+// Safe to call from background worker threads.
+double probeVideoDuration(const QString &source);
+QImage extractVideoFrame(const QString &source, double timestampSec, int maxPx);
+
 } // namespace Platform

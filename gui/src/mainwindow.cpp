@@ -686,6 +686,7 @@ void MainWindow::activateWithToken(const QString &token)
 
 void MainWindow::hideAway(const QString &activationToken)
 {
+    m_view->hideHoverPreview();
     // Spend the launch token on the window before it goes, or KDE keeps
     // bouncing the launch icon until it gives up waiting.
     if (!activationToken.isEmpty() && onWayland() && windowHandle() && windowHandle()->isExposed()) {
@@ -803,6 +804,8 @@ bool MainWindow::event(QEvent *e)
         auto &list = windows();
         list.removeAll(QPointer<MainWindow>(this));
         list.prepend(this);
+    } else if (e->type() == QEvent::WindowDeactivate) {
+        m_view->hideHoverPreview();
     }
     return QMainWindow::event(e);
 }
@@ -1924,6 +1927,7 @@ void MainWindow::wheelEvent(QWheelEvent *e)
 
 void MainWindow::closeEvent(QCloseEvent *e)
 {
+    m_view->hideHoverPreview();
     QSettings s;
     s.setValue("window/geometry", saveGeometry());
     s.setValue("view/columns", m_view->header()->saveState());

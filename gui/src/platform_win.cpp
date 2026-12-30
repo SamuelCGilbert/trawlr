@@ -1,18 +1,26 @@
 #include "platform.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QMap>
 #include <QPointer>
 #include <QProcess>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
 #include <thread>
 
 #include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <propvarutil.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -462,4 +470,222 @@ QImage Platform::nativeThumbnail(const QString &path, int maxPx)
     if (!out.isNull() && (out.width() > maxPx || out.height() > maxPx))
         out = out.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     return out;
+}
+
+namespace {
+
+std::wstring mfUrlForSource(const QString &source)
+{
+    if (source.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)
+        || source.startsWith(QLatin1String("https://"), Qt::CaseInsensitive))
+        return source.toStdWString();
+    return QDir::toNativeSeparators(source).toStdWString();
+}
+
+IMFSourceReader *openMfReader(const QString &source)
+{
+    IMFAttributes *attrs = nullptr;
+    if (FAILED(MFCreateAttributes(&attrs, 2)))
+        return nullptr;
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    IMFSourceReader *reader = nullptr;
+    const std::wstring wsrc = mfUrlForSource(source);
+    const HRESULT hr = MFCreateSourceReaderFromURL(wsrc.c_str(), attrs, &reader);
+    attrs->Release();
+    return SUCCEEDED(hr) ? reader : nullptr;
+}
+
+QImage extractVideoViaFfmpegWin(const QString &source, double timestampSec, int maxPx)
+{
+    static const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty())
+        return {};
+    const QString filter = QStringLiteral("scale=%1:%1:force_original_aspect_ratio=decrease").arg(maxPx);
+    const QString ss = QString::number(qMax(0.0, timestampSec), 'f', 2);
+    QProcess proc;
+    proc.start(ffmpeg, {
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-ss"), ss,
+        QStringLiteral("-i"), source,
+        QStringLiteral("-frames:v"), QStringLiteral("1"),
+        QStringLiteral("-vf"), filter,
+        QStringLiteral("-f"), QStringLiteral("image2pipe"),
+        QStringLiteral("-vcodec"), QStringLiteral("mjpeg"),
+        QStringLiteral("-q:v"), QStringLiteral("4"),
+        QStringLiteral("-"),
+    });
+    if (!proc.waitForFinished(15000)) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        return {};
+    }
+    if (proc.exitCode() != 0)
+        return {};
+    const QByteArray data = proc.readAllStandardOutput();
+    if (data.isEmpty())
+        return {};
+    QBuffer buf;
+    buf.setData(data);
+    if (!buf.open(QIODevice::ReadOnly))
+        return {};
+    QImageReader reader(&buf);
+    reader.setAutoTransform(true);
+    QImage img = reader.read();
+    if (!img.isNull() && (img.width() > maxPx || img.height() > maxPx))
+        img = img.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    return img;
+}
+
+} // namespace
+
+double Platform::probeVideoDuration(const QString &source)
+{
+    if (source.isEmpty())
+        return -1.0;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool mfOk = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    double duration = -1.0;
+    if (mfOk) {
+        if (IMFSourceReader *reader = openMfReader(source)) {
+            PROPVARIANT var;
+            PropVariantInit(&var);
+            if (SUCCEEDED(reader->GetPresentationAttribute(DWORD(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &var))) {
+                if (var.vt == VT_UI8 && var.uhVal.QuadPart > 0)
+                    duration = double(var.uhVal.QuadPart) / 10000000.0;
+                else if (var.vt == VT_I8 && var.hVal.QuadPart > 0)
+                    duration = double(var.hVal.QuadPart) / 10000000.0;
+                PropVariantClear(&var);
+            }
+            reader->Release();
+        }
+        MFShutdown();
+    }
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    if (duration > 0.0 && duration < 86400.0 * 30.0)
+        return duration;
+
+    static const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
+    if (!ffprobe.isEmpty()) {
+        QProcess proc;
+        proc.start(ffprobe, {
+            QStringLiteral("-v"), QStringLiteral("error"),
+            QStringLiteral("-show_entries"), QStringLiteral("format=duration"),
+            QStringLiteral("-of"), QStringLiteral("default=noprint_wrappers=1:nokey=1"),
+            source,
+        });
+        if (proc.waitForFinished(10000) && proc.exitCode() == 0) {
+            bool ok = false;
+            const double secs = QString::fromUtf8(proc.readAllStandardOutput()).trimmed().toDouble(&ok);
+            if (ok && secs > 0.0 && secs < 86400.0 * 30.0)
+                return secs;
+        } else if (proc.state() != QProcess::NotRunning) {
+            proc.kill();
+            proc.waitForFinished(1000);
+        }
+    }
+    return -1.0;
+}
+
+QImage Platform::extractVideoFrame(const QString &source, double timestampSec, int maxPx)
+{
+    if (source.isEmpty() || maxPx <= 0)
+        return {};
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool mfOk = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    QImage out;
+    if (mfOk) {
+        if (IMFSourceReader *reader = openMfReader(source)) {
+            reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+            reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+
+            IMFMediaType *reqType = nullptr;
+            if (SUCCEEDED(MFCreateMediaType(&reqType)) && reqType) {
+                reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                const bool typeOk = SUCCEEDED(reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, reqType));
+                reqType->Release();
+
+                if (typeOk) {
+                    if (timestampSec > 0.0) {
+                        PROPVARIANT pos;
+                        PropVariantInit(&pos);
+                        pos.vt = VT_I8;
+                        pos.hVal.QuadPart = LONGLONG(timestampSec * 10000000.0);
+                        reader->SetCurrentPosition(GUID_NULL, pos);
+                        PropVariantClear(&pos);
+                    }
+
+                    IMFMediaType *actualType = nullptr;
+                    UINT32 width = 0, height = 0;
+                    LONG stride = 0;
+                    if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actualType)) && actualType) {
+                        MFGetAttributeSize(actualType, MF_MT_FRAME_SIZE, &width, &height);
+                        UINT32 rawStride = 0;
+                        if (SUCCEEDED(actualType->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)))
+                            stride = static_cast<LONG>(rawStride);
+                        actualType->Release();
+                    }
+
+                    IMFSample *sample = nullptr;
+                    for (int attempt = 0; attempt < 8 && !sample; ++attempt) {
+                        DWORD flags = 0;
+                        LONGLONG ts = 0;
+                        const HRESULT rhr = reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample);
+                        if (FAILED(rhr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+                            break;
+                        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                            IMFMediaType *mt = nullptr;
+                            if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &mt)) && mt) {
+                                MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &width, &height);
+                                UINT32 rawStride = 0;
+                                if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)))
+                                    stride = static_cast<LONG>(rawStride);
+                                mt->Release();
+                            }
+                        }
+                    }
+
+                    if (sample && width > 0 && height > 0) {
+                        IMFMediaBuffer *buf = nullptr;
+                        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                            BYTE *data = nullptr;
+                            DWORD curLen = 0;
+                            if (SUCCEEDED(buf->Lock(&data, nullptr, &curLen)) && data) {
+                                const int rowBytes = int(width) * 4;
+                                const int absStride = stride != 0 ? int(std::abs(stride)) : rowBytes;
+                                if (absStride >= rowBytes && DWORD(absStride) * height <= curLen) {
+                                    QImage img(int(width), int(height), QImage::Format_RGB32);
+                                    if (!img.isNull()) {
+                                        const bool bottomUp = stride < 0;
+                                        for (UINT32 y = 0; y < height; ++y) {
+                                            const UINT32 srcY = bottomUp ? (height - 1 - y) : y;
+                                            std::memcpy(img.scanLine(int(y)), data + size_t(srcY) * size_t(absStride), size_t(rowBytes));
+                                        }
+                                        out = img;
+                                    }
+                                }
+                                buf->Unlock();
+                            }
+                            buf->Release();
+                        }
+                        sample->Release();
+                    }
+                }
+            }
+            reader->Release();
+        }
+        MFShutdown();
+    }
+    if (SUCCEEDED(com))
+        CoUninitialize();
+
+    if (!out.isNull()) {
+        if (out.width() > maxPx || out.height() > maxPx)
+            out = out.scaled(maxPx, maxPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return out;
+    }
+    return extractVideoViaFfmpegWin(source, timestampSec, maxPx);
 }

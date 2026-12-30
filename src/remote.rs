@@ -643,7 +643,7 @@ impl RemoteManager {
     ) -> Result<ThumbnailData, String> {
         let remote = self.resolved(remote_name)?;
         let clean = validate_rel_path(rel_path)?;
-        let px = size.clamp(32, 512);
+        let px = size.clamp(32, 1024);
         let password = remote.read_password()?;
         let auth = basic_auth_header(&remote.username, password.as_deref());
 

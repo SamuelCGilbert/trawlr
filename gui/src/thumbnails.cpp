@@ -321,22 +321,6 @@ QImage generateRemoteThumbnail(const Row &row, const QString &ext, int maxPx, Wo
         if (!img.isNull())
             return img;
     }
-
-    // 3. Last resort for videos on generic WebDAV or servers without Movie
-    // previews: mint a localhost HTTP Range stream URL and grab 1 frame.
-    if (ThumbnailCache::isVideoExt(ext)) {
-        const QJsonObject st = conn.call({
-            {QStringLiteral("op"), QStringLiteral("stream")},
-            {QStringLiteral("remote"), row.remote},
-            {QStringLiteral("path"), row.remotePath},
-        }, 10000);
-        const QString url = st.value(QStringLiteral("url")).toString();
-        if (st.value(QStringLiteral("ok")).toBool() && !url.isEmpty()) {
-            QImage img = extractVideoWithFfmpeg(url, maxPx);
-            if (!img.isNull())
-                return img;
-        }
-    }
     return {};
 }
 
