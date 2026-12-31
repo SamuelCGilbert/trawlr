@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy policy | Trawlr</title>
+<meta name="description" content="What Trawlr, the file name search app for Linux, Windows and macOS, stores on your computer, who can see it, what it sends over the network, and how to delete it.">
+<link rel="canonical" href="https://trawlr.io/privacy.html">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+:root {
+  --accent: #6366f1; --canvas: #ffffff; --border: #e3e3ea; --text: #18181d;
+  --dim: #5b5c66; --faint: #8a8b96; --code: #f1f1f5; --surface: #f7f7f9;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #7c7ff5; --canvas: #121317; --border: #2c2d35; --text: #ececf0;
+    --dim: #a2a3ad; --faint: #71727d; --code: #22232a; --surface: #17181c;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--canvas); color: var(--text);
+  font: 16px/1.65 system-ui, -apple-system, "Segoe UI", "Noto Sans", Ubuntu, Cantarell, sans-serif;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code { font-family: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", "Noto Sans Mono", Menlo, monospace; font-size: .88em; background: var(--code); padding: .1em .35em; border-radius: 5px; overflow-wrap: anywhere; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+header { border-bottom: 1px solid var(--border); }
+header .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--text); }
+.brand:hover { text-decoration: none; }
+.brand img { width: 28px; height: 28px; }
+nav { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+nav a { color: var(--dim); }
+article { max-width: 760px; margin: 0 auto; padding: 48px 24px 64px; }
+h1 { font-size: clamp(30px, 5vw, 42px); letter-spacing: -.02em; line-height: 1.15; margin: 0 0 8px; }
+.date { color: var(--faint); margin: 0 0 28px; }
+h2 { font-size: 22px; letter-spacing: -.01em; margin: 40px 0 10px; }
+h3 { font-size: 17px; margin: 24px 0 6px; }
+ul { padding-left: 1.3em; }
+li { margin: 4px 0; }
+.summary { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 4px 22px; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; margin: 10px 0; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+th { color: var(--dim); font-weight: 600; }
+.tablewrap { overflow-x: auto; }
+footer { border-top: 1px solid var(--border); padding: 32px 0 48px; color: var(--faint); font-size: 14px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+footer a { color: var(--dim); }
+@media (max-width: 640px) {
+  table, tbody, tr, td { display: block; width: 100%; }
+  tr.head { display: none; }
+  tr { border-bottom: 1px solid var(--border); padding: 10px 0; }
+  td { border: 0; padding: 2px 0; }
+  td.what { font-weight: 600; padding-bottom: 4px; }
+  td[data-label]::before { content: attr(data-label) ": "; color: var(--dim); }
+}
+@media (max-width: 640px) { .wrap { padding: 0 16px; } article { padding: 32px 16px 48px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <a class="brand" href="/"><img src="icon.svg" alt="">Trawlr</a>
+    <nav>
+      <a href="/#download">Download</a>
+      <a href="https://github.com/SamuelCGilbert/trawlr">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<article>
+<h1>Privacy policy</h1>
+<p class="date">Effective 31 December 2026. Applies to every version of Trawlr (the <code>trawlrd</code> service, the Trawlr window and the <code>trawlr</code> command) on Linux, Windows and macOS, and to this website.</p>
+
+<div class="summary">
+<p><strong>In short:</strong> Trawlr runs entirely on your computer. It has no account, no telemetry, no analytics, no crash reporting and no update check, so the developer receives nothing about you, your computer or your files. It reads file and folder <em>names</em>, sizes and dates, never file contents. The only network connections it makes are to servers you configure yourself as remote sources, and to itself on <code>127.0.0.1</code>.</p>
+</div>
+
+<h2>Who is responsible</h2>
+<p>Trawlr is free, open-source software (GPL-3.0) written by Sam Gilbert. Questions about this policy: <a href="mailto:sam@trawlr.io">sam@trawlr.io</a>. Security problems: <a href="mailto:security@trawlr.io">security@trawlr.io</a> (see <a href="https://github.com/SamuelCGilbert/trawlr/blob/main/SECURITY.md">SECURITY.md</a>). The source code is public, so every statement here can be checked at <a href="https://github.com/SamuelCGilbert/trawlr">github.com/SamuelCGilbert/trawlr</a>.</p>
+
+<h2>What Trawlr indexes</h2>
+<p>The <code>trawlrd</code> service keeps an index of every file and folder on the drives it is set to cover. By default that is every local drive, and it includes files in other users' folders, because the service runs with system privileges (root on Linux and macOS, the system account on Windows) so that it can list them. For each entry the index holds:</p>
+<ul>
+  <li>the name and the folder it is in (its path),</li>
+  <li>its size, its dates (such as the date modified) and whether it is a file or a folder.</li>
+</ul>
+<p>Trawlr never opens files to read their contents. You choose what is covered with <code>roots</code>, <code>exclude</code> and <code>exclude_names</code> in the configuration file (see <a href="https://github.com/SamuelCGilbert/trawlr#configuration">Configuration</a>). Virtual filesystems and network mounts are left out unless you add them, and Timeshift and Snapper snapshot folders are left out by default.</p>
+<p>If you add a <strong>remote source</strong> (Nextcloud or WebDAV), the index also holds the names, paths, sizes, dates and version tags (etags) of the files on that server that your account can see.</p>
+
+<h2>Where it is stored, and for how long</h2>
+<p>The index lives in the service's memory while it runs, and is saved to disk so that the next start is quick. It is kept until you delete it or uninstall Trawlr. It is not sent anywhere.</p>
+<div class="tablewrap">
+<table>
+  <tr class="head"><th></th><th>Linux</th><th>Windows</th><th>macOS</th></tr>
+  <tr><td class="what">Saved index</td><td data-label="Linux"><code>/var/lib/trawlrd/index.db</code>, root only (per-user mode: <code>~/.cache/trawlrd/index.db</code>)</td><td data-label="Windows"><code>C:\ProgramData\Trawlr\index.db</code>, administrators only</td><td data-label="macOS"><code>/Library/Application Support/Trawlr/index.db</code>, root only</td></tr>
+  <tr><td class="what">Configuration (including any remote-source account)</td><td data-label="Linux"><code>/etc/trawlrd/</code></td><td data-label="Windows"><code>C:\ProgramData\Trawlr\config.toml</code></td><td data-label="macOS"><code>/Library/Application Support/Trawlr/config.toml</code></td></tr>
+  <tr><td class="what">Service log</td><td data-label="Linux">the system journal</td><td data-label="Windows"><code>C:\ProgramData\Trawlr\trawlrd.log</code></td><td data-label="macOS"><code>/Library/Logs/Trawlr/</code></td></tr>
+  <tr><td class="what">Window settings</td><td data-label="Linux"><code>~/.config/trawlr/</code></td><td data-label="Windows">registry, <code>HKEY_CURRENT_USER\Software\trawlr</code></td><td data-label="macOS"><code>~/Library/Preferences/</code> (<code>io.trawlr</code>)</td></tr>
+  <tr><td class="what">Downloaded remote files (cache)</td><td data-label="Linux"><code>~/.cache/trawlr/remotes/</code></td><td data-label="Windows"><code>%LOCALAPPDATA%\cache\trawlr\remotes\</code></td><td data-label="macOS"><code>~/Library/Caches/trawlr/remotes/</code></td></tr>
+  <tr><td class="what">Remote files you keep on the device</td><td data-label="Linux"><code>~/.local/share/trawlr/offline/</code></td><td data-label="Windows"><code>%LOCALAPPDATA%\trawlr\offline\</code></td><td data-label="macOS"><code>~/Library/Application Support/trawlr/offline/</code></td></tr>
+</table>
+</div>
+<ul>
+  <li>The <strong>service log</strong> records starts, stops, errors and warnings. A message about a problem can name the folder or remote server it concerns. Passwords are never logged.</li>
+  <li>The <strong>window settings</strong> are your preferences (theme, columns, hotkeys, search options) and the folders you chose to hide from results. What you type into the search box is not saved.</li>
+  <li><strong>Downloaded remote files</strong> are copies of files you opened from a remote source. The cache has a size limit you can set under <strong>Options → General</strong>; when it is full, the files opened longest ago are removed. Files you mark <strong>Always Keep on This Device</strong> stay until you remove them.</li>
+  <li>When a remote video is <strong>streamed</strong> to a media player, the data passes through a small server inside <code>trawlrd</code> that listens only on <code>127.0.0.1</code> (this computer), uses an unguessable address for each file, and holds recent pieces in memory only (at most 192 MB).</li>
+</ul>
+
+<h2>Who can see the index</h2>
+<p>Because the index lists names from every user's folders, the service decides who may search it using the identity the operating system reports for each connection, not anything the program connecting claims:</p>
+<ul>
+  <li><strong>Linux:</strong> root, the users in <code>allowed_users</code> (the installer adds the user who installed it), and members of the groups in <code>allowed_groups</code>: by default the administrator groups (<code>sudo</code>, <code>wheel</code>, <code>admin</code>) and a <code>trawlr</code> group, which is empty until an administrator adds someone.</li>
+  <li><strong>Windows:</strong> administrators and members of a local <code>trawlr</code> group. The service answers only on this computer; it refuses connections from the network.</li>
+  <li><strong>macOS:</strong> root and members of the <code>admin</code> group. Adding <code>staff</code> to <code>allowed_groups</code> lets every user in.</li>
+</ul>
+<p>Anyone allowed to search can see names in folders they could not otherwise open, so on a shared computer treat that permission like administrator rights. Everyone else gets no answer. The saved index file itself is readable only by root or administrators. If you add a remote source, everyone allowed to search can also find, open and download that server's files through the configured account, and delete them unless the source is set to <code>read_only = true</code>. Details: <a href="https://github.com/SamuelCGilbert/trawlr#who-can-search">Who can search</a>.</p>
+
+<h2>Network connections</h2>
+<p>Without a remote source, Trawlr makes no network connections at all. On Linux the service is started with networking switched off (<code>PrivateNetwork=yes</code>) unless you install the drop-in that enables remote sources. Trawlr does not check for updates; updates come through your package manager, winget or Homebrew, or a download you start yourself.</p>
+<p>If you configure a remote source, <code>trawlrd</code> connects only to the server URL you entered, and only to:</p>
+<ul>
+  <li>list its folders (WebDAV <code>PROPFIND</code>). For Nextcloud it asks for the top folder's version tag every <code>poll_interval_seconds</code> (60 by default; 0 turns polling off) and walks only the folders that changed;</li>
+  <li>download a file when you open, keep or stream it (HTTP <code>GET</code>);</li>
+  <li>delete a file when you choose <strong>Delete from</strong> the server (WebDAV <code>DELETE</code>).</li>
+</ul>
+<p>No other server is contacted. The window and the <code>trawlr</code> command talk only to the local <code>trawlrd</code> service, never to the internet.</p>
+
+<h2>Remote-source passwords</h2>
+<p>A remote source signs in with a user name and a password, ideally a Nextcloud app password that you can revoke at any time from Nextcloud's security settings. You store it either in a separate file named by <code>password_file</code> (recommended; make it readable by root or administrators only) or directly in the configuration file. Trawlr reads it at start, keeps it in memory, and sends it only to that server, using HTTP Basic authentication. With an <code>https://</code> address the connection is encrypted and the server's certificate is checked; an <code>http://</code> address sends the password unencrypted, so use it only on a network you trust. Trawlr never sends the password anywhere else, never logs it, and never stores it in the index or the window settings.</p>
+
+<h2>Deleting your data</h2>
+<ul>
+  <li><strong>Remote files on this device:</strong> right-click → <strong>Free Up Space</strong> or <strong>Delete Local Copy</strong>, or clear everything under <strong>Options → General</strong>.</li>
+  <li><strong>Part of the index:</strong> add the folder to <code>exclude</code> in the configuration and restart the service. To clear the whole saved index, stop the service and delete the index file; it is rebuilt from the disk at the next start.</li>
+  <li><strong>A remote source:</strong> remove its <code>[[remote]]</code> section and the password file, restart the service, and revoke the app password on the server.</li>
+  <li><strong>Everything, on Windows:</strong> uninstalling from <em>Settings → Apps</em> (or <code>winget uninstall SamuelCGilbert.Trawlr</code>) removes <code>C:\ProgramData\Trawlr</code>: the index, the log and the configuration. Each user's window settings and downloaded files stay; delete the folders in the table above to remove them too.</li>
+  <li><strong>Everything, on macOS:</strong> <code>sudo "/Applications/Trawlr.app/Contents/Resources/uninstall.sh"</code> removes the app, the index, the configuration and the logs.</li>
+  <li><strong>Everything, on Linux:</strong> on Debian and Ubuntu, <code>sudo apt purge trawlr</code> removes the index and configuration. With other package managers, uninstall the package, then <code>sudo rm -rf /var/lib/trawlrd /etc/trawlrd</code>. Per-user files are in the folders listed above.</li>
+</ul>
+
+<h2>This website and downloads</h2>
+<p>trawlr.io is a static site hosted on GitHub Pages; <code>www.trawlr.io</code> passes through Cloudflare. It sets no cookies and has no analytics, advertising or third-party scripts. GitHub and Cloudflare process the technical data any web request carries (such as your IP address) to serve and protect the site, under their own policies: <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub</a>, <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>. Installers and packages are downloaded from GitHub Releases and from this site; winget and Homebrew are run by Microsoft and the Homebrew project under their own policies. If you email us, your message is used only to reply.</p>
+
+<h2>Children</h2>
+<p>Trawlr collects nothing from anyone, children included.</p>
+
+<h2>Changes</h2>
+<p>If Trawlr's handling of data changes, this page will be updated before the release that changes it, with a new effective date. Its history is public in the <a href="https://github.com/SamuelCGilbert/trawlr/commits/main/site/privacy.html">repository</a>.</p>
+</article>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Trawlr is free software under the <a href="https://github.com/SamuelCGilbert/trawlr/blob/main/LICENSE">GPL-3.0</a>. Not affiliated with voidtools.</span>
+    <span><a href="https://github.com/SamuelCGilbert/trawlr/issues">Report a problem</a> · <a href="https://github.com/SamuelCGilbert/trawlr/blob/main/SECURITY.md">Security</a> · <a href="/privacy.html">Privacy</a> · <a href="https://github.com/SamuelCGilbert/trawlr">GitHub</a></span>
+  </div>
+</footer>
+</body>
+</html>

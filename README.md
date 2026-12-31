@@ -520,6 +520,12 @@ journal, [`indexer.rs`](src/win/indexer.rs) applies them, and [`pipe.rs`](src/wi
 [`fsevents.rs`](src/mac/fsevents.rs), [`indexer.rs`](src/mac/indexer.rs) and
 [`service.rs`](src/mac/service.rs) (launchd).
 
+## Privacy
+
+Trawlr has no account, telemetry, analytics or update check, and it never reads file contents.
+It connects only to the remote sources you configure. The [privacy policy](https://trawlr.io/privacy.html)
+lists what it stores, where, who can search it, and how to delete it.
+
 ## License
 
 Copyright © 2026 Sam Gilbert. Trawlr is free software: you can redistribute it and/or
